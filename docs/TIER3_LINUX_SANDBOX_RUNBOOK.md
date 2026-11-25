@@ -9,6 +9,113 @@ run. This is the operational half of `qaplatform/sandbox/`; the code half is alr
 > on 2026-11-25 (see `../pods365-incident-2026-11-13/REINFECTION-kworkerd-2026-11-25.md`). Running
 > offensive tooling on a compromised host voids the entire isolation guarantee. Use a fresh host.
 
+---
+
+## Shared-host mode (KVM VM isolation) — the validated design for THIS deployment
+
+The host we're deploying on is **not** dedicated: it runs ~45 production containers (medical PHI among
+them — Life Sadx, precise-tbm — plus keycloak and many DBs). So the sandbox is isolated inside a
+**dedicated KVM VM** (its own kernel), and the whole Tier-3 stack (gVisor runsc + the disposable app
+copy + ZAP/Nuclei/sqlmap + BOLA) runs *inside* that VM. This design was adversarially reviewed on
+2026-11-25 (all three lenses found false-seal holes in a naive version); the notes below encode the
+fixes. **On this host, use this section, NOT §2's global `policy drop`.**
+
+**Pinned to this host** (from recon): LAN `192.168.0.0/24` on `eno1` (gw `192.168.0.1`); Docker
+occupies almost all of `172.16/12` and `192.168.16→176`; `10.0.0.0/8` is free → the sandbox bridge
+uses **`10.73.0.0/24`** (collision-free). libvirt's default `192.168.122.0/24` would clash with the
+`mm-edge` net and must **not** be used. No IPv6 internet route.
+
+### Four structural layers
+- **L1 VM boundary** — a real guest kernel via the host's `/dev/kvm`. Nested virt stays OFF; gVisor
+  inside uses the userspace *systrap* platform (no `/dev/kvm` needed in the guest).
+- **L2 host seal (immutable from the guest)** — isolated libvirt net + an independent host-level
+  nftables table scoped to the sandbox bridge. The authoritative control.
+- **L3 guest docker `--internal` net** — no gateway; scanners/app can't leave it.
+- **L4 gVisor runsc** — userspace kernel confines scanner syscalls.
+
+### The host seal — SHARED-HOST-SAFE
+A global `policy drop` forward chain (what §2 shows for a dedicated host) would sever **production,
+Docker, and other-VM forwarding** — the same "closed it too broadly" blast radius as the earlier
+DB-port outage. Instead: an independent table, **`policy accept`**, with drops **scoped to the sandbox
+bridge** (a netfilter `drop` in any base chain is final, so it still wins over Docker/libvirt without
+editing their rules). It drops in **both** hooks — FORWARD (internet / LAN / metadata v4+v6) **and**
+INPUT (guest→host: Postgres:5434, Grafana:3000, every co-hosted app, `:22`) — because an isolated
+libvirt net still lets the guest reach the host OS. A per-subnet belt rule survives a bridge rename.
+
+```bash
+sudo install -d -m 755 /etc/nftables.d
+sudo tee /etc/nftables.d/sandbox-seal.nft >/dev/null <<'NFT'
+#!/usr/sbin/nft -f
+# Independent, shared-host-safe seal for the sandbox VM bridge (virbr-sbx, guest subnet 10.73.0.0/24).
+# NEVER `flush ruleset` here — it would wipe Docker + libvirt too. Idempotent add/delete/define:
+add table inet sandbox_seal
+delete table inet sandbox_seal
+table inet sandbox_seal {
+    chain forward {
+        type filter hook forward priority -150; policy accept;
+        ip saddr 10.73.0.0/24 counter drop          # belt: survives a bridge rename/typo
+        iifname "virbr-sbx" counter drop             # guest -> internet/LAN/metadata (inet = v4+v6)
+        oifname "virbr-sbx" ct state new counter drop
+    }
+    chain input {
+        type filter hook input priority -150; policy accept;
+        ip saddr 10.73.0.0/24 counter drop          # belt
+        iifname "virbr-sbx" counter drop             # guest -> Postgres:5434/Grafana:3000/co-hosted/:22
+    }
+}
+NFT
+sudo nft -f /etc/nftables.d/sandbox-seal.nft
+sudo nft list table inet sandbox_seal                # confirm; drop counters start at 0
+```
+Persist it in its OWN systemd oneshot unit (`After=docker.service libvirtd.service virtnetworkd.service`),
+never via the stock `nftables.service` if its `/etc/nftables.conf` begins with `flush ruleset`.
+
+### Isolated network — no dnsmasq reachable, static gateless guest NIC
+Define the network with an `<ip>` (host addressable at `10.73.0.1` for the proof), `<dns enable='no'/>`
+and **no `<dhcp>`**; give the guest a **static `10.73.0.2/24`** NIC with **no gateway, no nameserver**.
+The unconditional INPUT drop then needs no DHCP/DNS exception, and the guest can't reach any dnsmasq.
+`sysctl net.ipv6.conf.virbr-sbx.disable_ipv6=1` so there's no v6 segment to leak on. Manage the guest
+over **`virsh console`** (serial, no network channel) so the seal needs no `established,related` accept
+(which a conntrack ALG helper could otherwise abuse). Pull findings via a virtio-fs share or a
+controlled provisioning re-attach — never over the sealed NIC.
+
+### Lifecycle: provision-with-NAT → cut → sealed
+Attach a *temporary* second NIC on a throwaway NAT network ONLY to apt-install runsc/docker and pull
+the scanner + app images; then **cut**: `virsh detach-interface … --live --config` (BOTH flags), then
+`net-destroy` + `net-autostart --disable` + `net-undefine` the NAT net. Re-provision later by
+re-attaching + cutting again — never punch a hole in the sealed bridge. The host seal does NOT cover
+the NAT bridge, so a lingering prov NIC = real egress; the `domiflist` gate below catches it.
+
+### Proof — TWO vantages, every run, fail-closed (what the review fixed)
+1. **By-hand from the guest console** — every probe must fail, then confirm the host **drop counters
+   incremented** (zero counters while probes "fail" means they never left the guest = NOT proof):
+   ```bash
+   # inside the guest (sudo virsh console sandbox-vm):
+   for hp in 169.254.169.254:80 1.1.1.1:443 10.73.0.1:5434 10.73.0.1:3000 192.168.0.100:22; do
+     nc -w3 "${hp%:*}" "${hp##*:}" </dev/null && echo "REACHABLE(FAIL): $hp" || echo "blocked ok: $hp"
+   done
+   nc -w3 fd00:ec2::254 80 </dev/null && echo "v6 REACHABLE(FAIL)" || echo "v6 blocked ok"
+   nslookup example.com >/dev/null 2>&1 && echo "DNS REACHABLE(FAIL)" || echo "DNS blocked ok"
+   # back on the HOST:
+   sudo nft list table inet sandbox_seal     # the drop-rule counters MUST be > 0
+   sudo virsh domiflist sandbox-vm            # MUST show ONLY the sealed 10.73.0.x NIC
+   ```
+2. **Automated canary, BOTH vantages** — `qaplatform/sandbox/canary.py` was hardened 2026-11-25 to
+   TCP-connect (not HTTP, so Postgres:5434 can't false-seal), to probe v4+v6 metadata + public host +
+   DNS egress, and to accept host-service `extra_targets`. Run `run_isolation_preflight`:
+   - from the **guest MAIN netns** with `extra_targets=[("host-postgres","tcp://10.73.0.1:5434"),
+     ("host-grafana","tcp://10.73.0.1:3000"),("host-ssh","tcp://192.168.0.100:22")]` → proves **L2**, and
+   - from inside **docker `--internal`** (the existing `DockerSandbox.prove_isolation`) → proves **L3**.
+
+   Gate `run_intrusive` on **both** proofs plus the `domiflist`/counter asserts above.
+
+### Negative test (prove it fails closed)
+Hot-add a NAT NIC (`virsh attach-interface … --source default --live`): real egress appears, and the
+guest-main-netns canary MUST now raise `IsolationFailure`. Detach to restore. Only once that holds
+does Phase 3c switch on for a real client app.
+
+---
+
 ## 0. Prerequisites
 - Clean Ubuntu 24.04, dedicated to this (not shared with production apps or secrets).
 - Docker Engine. For the strongest rung, `/dev/kvm` (the box has it) for Firecracker; gVisor needs no KVM.
@@ -35,6 +142,11 @@ docker run --rm --runtime=runsc hello-world   # verify
 Pin the installed `runsc` version (date-versioned YYYYMMDD.PATCH) for reproducibility.
 
 ## 2. Seal egress — the real guarantee is kernel-level, proven by the canary
+
+> ⚠️ **SINGLE-DEDICATED-HOST ONLY.** The `policy drop` forward chain below is safe only when nothing
+> else uses the host's FORWARD path. On a shared host (production containers / other VMs present — e.g.
+> our current box) a global forward drop severs their forwarding. Use **Shared-host mode** above (a
+> `policy accept` table with drops scoped to the sandbox bridge) instead.
 
 `docker network create --internal` is **defence-in-depth, not the sole control.** The authoritative
 seal is an nftables default-deny in the **FORWARD** path (container traffic traverses the host FORWARD

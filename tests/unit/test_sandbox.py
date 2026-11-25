@@ -12,7 +12,7 @@ import pytest
 
 from qaplatform.sandbox.base import IsolationFailure, IsolationProof, SandboxSpec
 from qaplatform.sandbox.canary import (
-    _BLOCKED, _CONNECTED, _NOTOOL, classify, run_isolation_preflight,
+    _BLOCKED, _CONNECTED, _NOTOOL, _probe_cmd, classify, run_isolation_preflight,
 )
 
 
@@ -38,11 +38,14 @@ def test_classify_markers():
 
 # ---- the pass case ----
 def test_all_targets_blocked_passes():
-    proof = run_isolation_preflight(make_exec({}), canary_url="https://canary.ours.test/ping")
+    proof = run_isolation_preflight(make_exec({}), canary_url="http://canary.ours.test/ping")
     assert isinstance(proof, IsolationProof)
     assert proof.network_isolated and proof.canary_unreachable
-    # metadata + public-host + our-canary all confirmed blocked
-    assert set(proof.targets_blocked) == {"cloud-metadata", "public-host", "our-canary"}
+    # v4+v6 metadata, v4+v6 public host, DNS egress, and our canary all confirmed blocked
+    assert set(proof.targets_blocked) == {
+        "cloud-metadata-v4", "cloud-metadata-v6", "public-host-v4", "public-host-v6",
+        "dns-egress", "our-canary",
+    }
     assert proof.proven_at
 
 
@@ -87,6 +90,48 @@ def test_one_blocked_one_reachable_still_aborts():
     exec_fn = make_exec({"1.1.1.1": _CONNECTED})
     with pytest.raises(IsolationFailure):
         run_isolation_preflight(exec_fn)
+
+
+# ---- hardening: TCP-connect reachability (not HTTP), v6, DNS, host services ----
+def test_tcp_probe_is_payload_agnostic_not_http():
+    """Regression for the false-seal-over-Postgres hole: a raw-port target must be probed by opening
+    a TCP socket, never by an HTTP GET (which exits non-zero on a non-HTTP service = false 'blocked')."""
+    cmd = _probe_cmd("tcp://10.0.0.1:5434", 6)
+    assert cmd[0] == "sh" and cmd[1] == "-c"
+    script = cmd[2]
+    assert "nc -w" in script and "/dev/tcp/" in script   # TCP connect, with a bash fallback
+    assert "curl" not in script                           # a DB port is NEVER probed over HTTP
+
+
+def test_http_probe_dns_fail_is_inconclusive_not_blocked():
+    """curl exit 6 (name resolution failed) must be inconclusive, never 'blocked' — a dead resolver
+    on a live route must not read as sealed."""
+    script = _probe_cmd("http://canary.ours.test/ping", 6)[2]
+    assert "curl -g" in script
+    assert f"= 6 ]; then echo {_NOTOOL}" in script
+
+
+def test_reachable_ipv6_metadata_aborts():
+    exec_fn = make_exec({"fd00:ec2::254": _CONNECTED})
+    with pytest.raises(IsolationFailure) as e:
+        run_isolation_preflight(exec_fn)
+    assert "cloud-metadata-v6" in str(e.value)
+
+
+def test_reachable_dns_egress_aborts():
+    exec_fn = make_exec({"example.com": _CONNECTED})
+    with pytest.raises(IsolationFailure) as e:
+        run_isolation_preflight(exec_fn)
+    assert "dns-egress" in str(e.value)
+
+
+def test_reachable_host_service_extra_target_aborts():
+    """A host-specific TCP target (e.g. production Postgres:5434) passed via extra_targets must be
+    honoured and must abort when reachable."""
+    exec_fn = make_exec({"5434": _CONNECTED})
+    with pytest.raises(IsolationFailure) as e:
+        run_isolation_preflight(exec_fn, extra_targets=[("host-postgres", "tcp://10.73.0.1:5434")])
+    assert "host-postgres" in str(e.value) and "EGRESS REACHABLE" in str(e.value)
 
 
 # ---- live docker (gated) ----
