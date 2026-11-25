@@ -162,6 +162,7 @@ def execute_all(settings: Settings, live_url: str, secrets: dict, run_dir: Path,
     from qaplatform.execute.lifecycle import run_lifecycle
     from qaplatform.execute.reveal import Revealer
     from qaplatform.execute.security import detect_api_base, run_security
+    from qaplatform.execute.active_security import run_safe_posture, run_safe_crafted
     from qaplatform.execute.load import run_load
     from qaplatform.execute.unit import run_unit
     from qaplatform.execute.sast import run_sast
@@ -181,6 +182,8 @@ def execute_all(settings: Settings, live_url: str, secrets: dict, run_dir: Path,
     default_enabled = set(PHASE2_MODULES) | {"security"}
     if repo_path is not None and options.get("tier", "full") in ("backend", "full"):
         default_enabled.add("sast")  # read the code for security weaknesses (Tier 2/3)
+    if options.get("tier", "full") in ("backend", "full"):
+        default_enabled.add("active_safe")  # Tier 3 Phase 3a: SAFE-on-live posture recon (+ gated crafted probes)
     if options.get("load") and options.get("load_authorized"):
         default_enabled.add("load")
     if options.get("unit"):
@@ -196,7 +199,7 @@ def execute_all(settings: Settings, live_url: str, secrets: dict, run_dir: Path,
     if options.get("tier") == "live":
         # Tier 1 (live URL, no source code): read-only health + safe clicks only.
         # No backend security probes, no create-then-delete writes, no load traffic, no repo unit tests.
-        drop = {"security", "provision", "load", "unit"}
+        drop = {"security", "provision", "load", "unit", "active_safe"}
         # forms/auth submit to the backend (login attempts, form posts). Anonymous Tier 1 stays
         # read-only, but when the user supplies credentials AND attests ownership, the login test
         # suite (masking, no-enumeration, wrong-password, logout) and form validation are run — it is
@@ -228,6 +231,22 @@ def execute_all(settings: Settings, live_url: str, secrets: dict, run_dir: Path,
 
     # Creds-independent: security assessment and the codebase's own unit tests run with or without a login.
     _run("security", lambda: run_security(settings, live_url, inv, ex.pages, api_base, events))
+
+    def _active_safe():
+        t, f = run_safe_posture(settings, live_url, inv, ex.pages, api_base, events)
+        # Crafted probes stay fail-closed: they fire ONLY when ownership is proven AND Phase-0
+        # SSRF isolation is confirmed. Absent those flags the call records a 'blocked' gate note
+        # and sends nothing. (docs/TIER3_ACTIVE_SECURITY_PLAN.md Phase 0 stop-condition.)
+        tc, fc = run_safe_crafted(
+            settings, live_url, inv, ex.pages, api_base, events,
+            owner_attested=bool(options.get("owner_attested")),
+            live_origin_proven=bool(options.get("live_origin_proven")),
+            phase0_isolation=bool(options.get("phase0_isolation")),
+            canary_url=options.get("canary_url", ""),
+        )
+        return t + tc, f + fc
+
+    _run("active_safe", _active_safe)
     if repo_path is not None:
         _run("sast", lambda: run_sast(repo_path, events))
         _run("unit", lambda: run_unit(repo_path, tag, events, env={"DATABASE_URL": settings.database_url.replace("+psycopg", "").replace("@localhost", "@postgres")} if options.get("unit_db") else None))
