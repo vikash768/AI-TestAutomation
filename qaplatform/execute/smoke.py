@@ -9,11 +9,9 @@ click". Failures are re-run before they are reported.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import logging
 import re
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse, urldefrag
@@ -26,6 +24,13 @@ from qaplatform.explore.browser import BrowserSession, attach_monitor, goto, log
 from qaplatform.explore.crawler import GuardResult, ObservedPage
 from qaplatform.explore.scripts import COLLECT_INTERACTIVE_JS, PAGE_STATE_JS
 from qaplatform.judge.gate import confidence, gate_status
+from qaplatform.records import (  # noqa: F401  (re-exported: existing call sites import these from here)
+    ComponentRecord,
+    FindingRecord,
+    TestRecord,
+    fingerprint,
+    step_of,
+)
 
 logger = logging.getLogger(__name__)
 EventCb = Callable[..., None]
@@ -77,80 +82,6 @@ def layered(comp: "ComponentRecord") -> bool:
     return any(not s.get("nav") for s in comp.reveal or [])
 
 
-def step_of(comp: "ComponentRecord") -> dict:
-    return {"selector": comp.selector, "role": comp.role, "name": comp.name or comp.label, "file": comp.code_file or None}
-
-
-@dataclass
-class ComponentRecord:
-    key: str
-    route: str
-    kind: str
-    label: str
-    source: str
-    code_file: str = ""
-    code_line: int | None = None
-    handler: str = ""
-    selector: str = ""
-    role: str = ""
-    name: str = ""
-    href: str | None = None
-    attrs: dict = field(default_factory=dict)
-    intent: dict = field(default_factory=dict)
-    action_class: str = "safe"
-    conditional: bool = False
-    page_url: str | None = None
-    page_protected: bool = False
-    visible: bool = False
-    enabled: bool = True
-    in_dialog: bool = False
-    status: str = "untested"
-    notes: str = ""
-    reveal: list = field(default_factory=list)
-    smoke_signals: dict = field(default_factory=dict)
-    db_id: int | None = None
-
-
-@dataclass
-class TestRecord:
-    test_key: str
-    name: str
-    technique: str
-    category: str
-    route: str
-    steps: list = field(default_factory=list)
-    expected: str = ""
-    observed: str = ""
-    status: str = "pass"
-    duration_ms: int = 0
-    reproduced_n: int = 0
-    reproduced_m: int = 0
-    component_key: str | None = None
-    db_id: int | None = None
-
-
-@dataclass
-class FindingRecord:
-    fingerprint: str
-    route: str
-    category: str
-    severity: str
-    title: str
-    description: str = ""
-    expected: str = ""
-    observed: str = ""
-    standard_ref: str = ""
-    viewport: str = ""
-    confidence: float = 0.9
-    reproduced_n: int = 0
-    reproduced_m: int = 0
-    status: str = "reported"
-    bucket: str = ""  # problem | review | info — set before the report (see report.html.finding_bucket)
-    evidence: list = field(default_factory=list)
-    component_key: str | None = None
-    test_key: str | None = None
-
-
 NAME_OF_JS = "el => (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || '').trim()"
 
 
@@ -185,10 +116,6 @@ def _try_visible(loc) -> bool:
         return loc.count() > 0 and loc.is_visible()
     except Exception:
         return False
-
-
-def fingerprint(*parts: str) -> str:
-    return hashlib.sha1("|".join(p or "" for p in parts).encode("utf-8")).hexdigest()[:20]
 
 
 def _slug(s: str) -> str:

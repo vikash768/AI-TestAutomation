@@ -9,7 +9,7 @@ pinned >=3.10.0; sqlmap `--technique=BEUT` (no stacked queries, never `--dump`).
 """
 from __future__ import annotations
 
-from qaplatform.execute.smoke import TestRecord
+from qaplatform.records import TestRecord
 from qaplatform.sandbox.base import EndpointInfo, IsolationFailure, IsolationProof
 from qaplatform.sandbox.bola import BolaConfig, run_bola
 from qaplatform.sandbox.normalize import normalize_nuclei, normalize_sqlmap, normalize_zap

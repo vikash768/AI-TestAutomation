@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 from urllib.parse import urljoin, urlparse
 
-from qaplatform.execute.smoke import FindingRecord, fingerprint
+from qaplatform.records import FindingRecord, fingerprint
 from qaplatform.sandbox.identities import Identity
 
 # (status, body, headers)

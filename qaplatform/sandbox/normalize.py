@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 
-from qaplatform.execute.smoke import FindingRecord, fingerprint
+from qaplatform.records import FindingRecord, fingerprint
 
 CATEGORY = "security"
 
