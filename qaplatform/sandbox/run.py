@@ -29,53 +29,150 @@ def require_isolation(proof: IsolationProof | None) -> None:
 # ---- command / plan builders (pure) ----
 
 def build_nuclei_cmd(target_url: str, secret_file: str, out_path: str,
-                     tags: str = "", rate: int = 150) -> list[str]:
-    cmd = ["nuclei", "-u", target_url, "-dast", "-ni",       # -ni: disable PUBLIC interactsh/OAST
-           "-rl", str(rate), "-fa", "low", "-jle", out_path]
+                     tags: str = "", rate: int = 150, list_file: str = "",
+                     templates_dir: str = "/root/nuclei-templates") -> list[str]:
+    """Nuclei DAST args (NO leading 'nuclei' — the pinned image ENTRYPOINT already is nuclei, so a
+    duplicate would make Go flag parsing stop at the first non-flag and silently drop every flag).
+
+    Fully offline: -duc disables the startup template-update call (which would hit the network and, in
+    the seal, hang); -ni disables the PUBLIC interactsh/OAST pool. The template path is ABSOLUTE so it
+    resolves regardless of CWD. DAST fuzzes request *parameters*, so prefer a URL list (-l ... -im list)
+    built from ZAP's export over a bare base URL, which has nothing to fuzz."""
+    cmd = ["-dast", "-ni", "-duc", "-nc", "-rl", str(rate), "-fa", "low", "-jle", out_path]
+    if list_file:
+        cmd += ["-l", list_file, "-im", "list"]              # parameterized URLs to fuzz
+    else:
+        cmd += ["-u", target_url]
     if secret_file:
         cmd += ["-secret-file", secret_file]                 # authenticated DAST
     if tags:
         cmd += ["-tags", tags]                               # validate with `nuclei -tgl` first
     else:
-        cmd += ["-t", "dast/"]
+        cmd += ["-t", f"{templates_dir.rstrip('/')}/dast/"]  # absolute, matches the mounted volume
     return cmd
 
 
+# sqlmap options we ALLOW. Anything else (dump, enumeration, --os-*, --file-*, --sql-shell, --update,
+# stacked queries, crawl, forms, tamper) is refused so "confirm, never exfiltrate; target only" is a
+# structural guarantee, not a convention.
+_SQLMAP_ALLOWED = {"url", "method", "data", "cookie", "headers", "testParameter", "technique",
+                   "level", "risk", "dbms", "smart", "batch", "flushSession", "timeout",
+                   "disableColoring", "answers"}
+_SQLMAP_TECHNIQUE = set("BEUT")   # boolean/error/union/time — all read-only; never S (stacked)
+
+
+def _assert_sqlmap_safe(opts: dict) -> None:
+    extra = set(opts) - _SQLMAP_ALLOWED
+    if extra:
+        raise ValueError(f"sqlmap option(s) not on the read-only allowlist: {sorted(extra)}")
+    tech = set(str(opts.get("technique", "BEUT")))
+    if not tech <= _SQLMAP_TECHNIQUE:
+        raise ValueError(f"sqlmap technique must be a subset of BEUT (read-only), got {opts.get('technique')!r}")
+
+
 def build_sqlmap_options(param: str, cookie: str = "", headers: str = "", dbms: str = "") -> dict:
-    """REST /option/<task>/set body. technique=BEUT = read-only confirmation only (omits S=stacked);
-    no --dump, ever."""
+    """REST /scan/<task>/start body. technique=BEUT = read-only confirmation only (omits S=stacked);
+    no dump/enumeration, ever (enforced by _assert_sqlmap_safe)."""
     opts = {"level": 2, "risk": 1, "technique": "BEUT", "smart": True, "batch": True,
-            "flushSession": True, "testParameter": param}
+            "flushSession": True, "testParameter": param, "disableColoring": True}
     if cookie:
         opts["cookie"] = cookie
     if headers:
         opts["headers"] = headers
     if dbms:
         opts["dbms"] = dbms
+    _assert_sqlmap_safe(opts)
     return opts
 
 
-def build_zap_plan(target_url: str, openapi_path: str, token: str = "") -> str:
-    """ZAP Automation Framework YAML: seed OpenAPI -> spiderAjax -> rule-limited activeScan ->
-    traditional-json-plus report. Scope locked to target_url."""
-    replacer = ""
+def build_sqlmap_argv(url: str, *, param: str = "", data: str = "", method: str = "",
+                      cookie: str = "", headers: str = "", dbms: str = "", out_dir: str = "/out",
+                      endpoint_host: str = "") -> list[str]:
+    """One-shot sqlmap CLI argv (preferred over the REST API: it writes the canonical injection block
+    to <out_dir>/<host>/log, which normalize_sqlmap already parses). Refuses off-target hosts and any
+    non-read-only option. No leading 'sqlmap' (image entrypoint provides it)."""
+    if endpoint_host:
+        from urllib.parse import urlsplit
+        h = urlsplit(url).netloc
+        if h and endpoint_host not in h:
+            raise ValueError(f"sqlmap url host {h!r} is not the sandbox endpoint {endpoint_host!r}")
+    opts = {"url": url, "technique": "BEUT"}
+    if method:
+        opts["method"] = method
+    if data:
+        opts["data"] = data
+    if param:
+        opts["testParameter"] = param
+    if cookie:
+        opts["cookie"] = cookie
+    if headers:
+        opts["headers"] = headers
+    if dbms:
+        opts["dbms"] = dbms
+    _assert_sqlmap_safe(opts)   # structural no-dump / read-only / allowlist guarantee
+    argv = ["-u", url, "--technique=BEUT", "--level=2", "--risk=1", "--batch", "--smart",
+            "--flush-session", "--disable-coloring", "--answers=crack=N,dict=N",
+            f"--output-dir={out_dir}"]
+    if method:
+        argv.append(f"--method={method}")
+    if data:
+        argv += ["--data", data]
+    if param:
+        argv += ["-p", param]
+    if cookie:
+        argv += ["--cookie", cookie]
+    if headers:
+        argv += ["--headers", headers]
+    if dbms:
+        argv.append(f"--dbms={dbms}")
+    return argv
+
+
+def build_zap_plan(target_url: str, openapi_path: str = "", token: str = "",
+                   max_scan_mins: int = 20, seeds: list[str] | None = None) -> str:
+    """ZAP Automation Framework YAML: (replacer) -> optional openapi seed -> requestor seeds -> spider
+    -> spiderAjax -> rule-limited activeScan -> URL export (for Nuclei) -> traditional-json-plus report.
+
+    Correctness/safety fixes baked in:
+      * failOnError:false + continueOnFailure:true, and the report job alwaysRun:true, so a Firefox
+        crash under gVisor or a missing spec cannot skip the report (which would read as 0 findings).
+      * includePaths is a Java regex -> re.escape the target; target is rstrip('/')'d (no '//b2b').
+      * the auth token is NOT written into the plan; it is injected at runtime as ${ZAP_AUTH_TOKEN}
+        (pass with `docker -e ZAP_AUTH_TOKEN=...`), so no secret lands in the plan file or the bundle.
+      * bounded scan time; the launcher must also pass `-silent` (no update/telemetry calls)."""
+    import json as _json
+    import re as _re
+    t = target_url.rstrip("/")
+    inc = _re.escape(t) + ".*"
+    jobs = []
     if token:
-        replacer = (
+        jobs.append(
             "  - type: replacer\n    parameters: {deleteAllRules: false}\n    rules:\n"
             "      - {description: auth, matchType: req_header, matchString: Authorization, "
-            f"matchRegex: false, replacementString: 'Bearer {token}'}}\n"
-        )
+            "matchRegex: false, replacementString: 'Bearer ${ZAP_AUTH_TOKEN}'}\n")
+    if openapi_path:
+        jobs.append("  - type: openapi\n    parameters: {apiFile: " + _json.dumps(openapi_path)
+                    + ", targetUrl: " + _json.dumps(t) + ", context: target}\n")
+    for s in (seeds or []):
+        jobs.append("  - type: requestor\n    parameters: {context: target}\n    requests:\n"
+                    "      - {url: " + _json.dumps(s) + ", method: GET}\n")
+    jobs.append("  - type: spider\n    parameters: {context: target, maxDuration: 3, maxDepth: 8}\n")
+    jobs.append("  - type: spiderAjax\n    parameters: {context: target, maxDuration: 3, maxCrawlDepth: 8, "
+                "numberOfBrowsers: 1, browserId: firefox-headless}\n")
+    jobs.append("  - type: passiveScan-wait\n    parameters: {maxDuration: 3}\n")
+    jobs.append("  - type: activeScan\n    parameters: {context: target, maxScanDurationInMins: "
+                + str(max_scan_mins) + ", maxRuleDurationInMins: 4, maxAlertsPerRule: 10, threadPerHost: 4}\n"
+                "    policyDefinition: {defaultStrength: Medium, defaultThreshold: Medium}\n")
+    jobs.append("  - type: export\n    parameters: {context: target, type: url, source: all, "
+                "fileName: /zap/wrk/zap-urls.txt}\n")
+    jobs.append("  - type: report\n    parameters: {template: traditional-json-plus, reportDir: /zap/wrk, "
+                "reportFile: zap-report, displayReport: false}\n    alwaysRun: true\n")
     return (
         "env:\n  contexts:\n    - name: target\n"
-        f"      urls: ['{target_url}']\n      includePaths: ['{target_url}.*']\n"
-        "      excludePaths: ['.*/logout.*', '.*/delete.*']\n"
-        "  parameters: {failOnError: true, progressToStdout: true}\njobs:\n"
-        + replacer +
-        f"  - type: openapi\n    parameters: {{apiFile: '{openapi_path}', targetUrl: '{target_url}', context: target}}\n"
-        "  - type: spiderAjax\n    parameters: {context: target, maxDuration: 10, maxCrawlDepth: 10, browserId: firefox-headless}\n"
-        "  - type: activeScan\n    parameters: {context: target, maxScanDurationInMins: 60, maxAlertsPerRule: 10}\n"
-        "    policyDefinition:\n      defaultStrength: Medium\n      defaultThreshold: Medium\n"
-        "  - type: report\n    parameters: {template: traditional-json-plus, reportDir: /zap/wrk, reportFile: zap-report, displayReport: false}\n"
+        "      urls: [" + _json.dumps(t) + "]\n      includePaths: [" + _json.dumps(inc) + "]\n"
+        "      excludePaths: ['.*/logout.*', '.*/delete.*', '.*/reset-password.*', '.*socket.io.*']\n"
+        "  parameters: {failOnError: false, continueOnFailure: true, progressToStdout: true}\njobs:\n"
+        + "".join(jobs)
     )
 
 

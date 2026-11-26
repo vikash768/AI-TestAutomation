@@ -10,7 +10,8 @@ import pytest
 from qaplatform.sandbox.base import EndpointInfo, IsolationFailure, IsolationProof
 from qaplatform.sandbox.normalize import normalize_nuclei, normalize_sqlmap, normalize_zap
 from qaplatform.sandbox.run import (
-    build_nuclei_cmd, build_sqlmap_options, build_zap_plan, require_isolation, run_intrusive,
+    _assert_sqlmap_safe, build_nuclei_cmd, build_sqlmap_argv, build_sqlmap_options, build_zap_plan,
+    require_isolation, run_intrusive,
 )
 
 
@@ -37,10 +38,40 @@ def test_zap_high_confidence_is_problem():
     x = f[0]
     assert x.severity == "high" and x.category == "security"
     assert x.status == "reported" and x.bucket == "problem"
-    assert x.route == "http://10.88.0.2:3000/api/items?id=1"
+    assert x.route == "/api/items?id"   # stable path+query-keys, not the per-run container IP
     assert "ZAP 40018" in x.standard_ref and "CWE-89" in x.standard_ref
     kinds = [e.get("type") for e in x.evidence]
     assert "requests" in kinds and "console" in kinds   # request/response captured
+    # the full URI is preserved in evidence even though the route is reduced
+    assert x.evidence[0]["items"][0]["url"] == "http://10.88.0.2:3000/api/items?id=1"
+
+
+def test_zap_passive_header_alert_is_review_not_problem():
+    """A passive alert (no attack payload) is a misconfiguration -> review, even at high confidence."""
+    passive = {"site": [{"@name": "http://10.88.0.2:3000", "alerts": [{
+        "name": "CSP: Wildcard Directive", "pluginid": "10055", "riskcode": "2", "confidence": "3",
+        "desc": "Content-Security-Policy includes a wildcard.", "cweid": "693",
+        "instances": [{"uri": "http://10.88.0.2:3000/", "method": "GET"}]}]}]}  # no param, no attack
+    f = normalize_zap(passive)
+    assert len(f) == 1 and f[0].status == "needs_review" and f[0].bucket == "review"
+
+
+def test_zap_authorization_is_redacted_in_evidence():
+    auth = json.loads(json.dumps(ZAP))
+    auth["site"][0]["alerts"][0]["instances"][0]["request-header"] = (
+        "GET /api/items?id=1 HTTP/1.1\nAuthorization: Bearer SECRET-TOKEN-123\n")
+    f = normalize_zap(auth)
+    blob = json.dumps(f[0].evidence)
+    assert "SECRET-TOKEN-123" not in blob and "[redacted]" in blob
+
+
+def test_zap_one_finding_per_instance():
+    multi = json.loads(json.dumps(ZAP))
+    multi["site"][0]["alerts"][0]["instances"].append({
+        "uri": "http://10.88.0.2:3000/api/orders?id=9", "method": "GET", "param": "id",
+        "attack": "id=9 OR 1=1", "evidence": "syntax error"})
+    f = normalize_zap(multi)
+    assert {x.route for x in f} == {"/api/items?id", "/api/orders?id"}
 
 
 def test_zap_low_confidence_is_review():
@@ -64,8 +95,17 @@ def test_nuclei_dast_hit_is_problem():
     f = normalize_nuclei(NUCLEI_LINE + "\n")
     assert len(f) == 1 and f[0].severity == "high"
     assert f[0].status == "reported" and f[0].bucket == "problem"
-    assert f[0].route == "http://10.88.0.2:3000/api/items?id=1"
+    assert f[0].route == "/api/items?id"
     assert "Nuclei sqli-detection" in f[0].standard_ref and "CWE-89" in f[0].standard_ref
+
+
+def test_nuclei_tech_detect_matcher_is_not_a_problem():
+    """A high-sev tech/version-detect template with matcher-status true must NOT book as a problem."""
+    line = json.dumps({"template-id": "nginx-version-detect", "matched-at": "http://10.88.0.2:3000/",
+                       "matcher-status": True, "is_fuzzing_result": False,
+                       "info": {"name": "Nginx Detect", "severity": "high"}})
+    f = normalize_nuclei(line)
+    assert f[0].status == "needs_review" and f[0].bucket == "review"
 
 
 def test_nuclei_info_is_info_bucket():
@@ -94,6 +134,7 @@ def test_sqlmap_confirmed_injection():
     f = normalize_sqlmap(SQLMAP_LOG, route="http://10.88.0.2:3000/api/items")
     assert len(f) == 1 and f[0].severity == "high" and f[0].status == "reported"
     assert "CWE-89" in f[0].standard_ref and "'id'" in f[0].title and f[0].bucket == "problem"
+    assert f[0].route == "/api/items"   # normalized to a stable path
 
 
 def test_sqlmap_no_injection():
@@ -132,8 +173,29 @@ def test_run_intrusive_aggregates_with_injected_runners():
 # ---------- builders ----------
 def test_builders_encode_safe_flags():
     cmd = build_nuclei_cmd("http://t", "/s.yaml", "/o.jsonl")
-    assert "-dast" in cmd and "-ni" in cmd and "-secret-file" in cmd
+    assert "-dast" in cmd and "-ni" in cmd and "-duc" in cmd and "-secret-file" in cmd
+    assert cmd[0] != "nuclei"   # no leading binary: the pinned image ENTRYPOINT is nuclei
+    assert any(a.startswith("/root/nuclei-templates") for a in cmd)   # absolute template path
     opts = build_sqlmap_options("id", cookie="sid=x")
     assert opts["technique"] == "BEUT" and "dump" not in opts   # no stacked queries, never dump
     plan = build_zap_plan("http://10.88.0.2:3000/", "/openapi.json", token="tok")
-    assert "traditional-json-plus" in plan and "http://10.88.0.2:3000/" in plan and "Bearer tok" in plan
+    assert "traditional-json-plus" in plan and '"http://10.88.0.2:3000"' in plan
+    assert "${ZAP_AUTH_TOKEN}" in plan and "Bearer tok" not in plan   # secret not baked into the plan
+    assert "alwaysRun: true" in plan and "failOnError: false" in plan   # report always runs
+    assert "//b2b" not in plan.replace("://", "")   # no double slash from a trailing-slash target
+
+
+def test_sqlmap_safety_allowlist():
+    # a confirm-only argv is fine, and never contains a dump/enumeration flag
+    argv = build_sqlmap_argv("http://10.73.0.9:3000/rest/products/search?q=1", param="q",
+                             endpoint_host="10.73.0.9:3000")
+    assert "--technique=BEUT" in argv
+    assert not any(bad in " ".join(argv) for bad in ("--dump", "--os-shell", "--sql-shell", "--file-read", "--all"))
+    # a forbidden option is refused at the type level
+    with pytest.raises(ValueError):
+        _assert_sqlmap_safe({"url": "http://x", "dump": True})
+    with pytest.raises(ValueError):
+        _assert_sqlmap_safe({"url": "http://x", "technique": "BEUTS"})   # S = stacked (write) rejected
+    # an off-target host is refused
+    with pytest.raises(ValueError):
+        build_sqlmap_argv("http://evil.example/x?q=1", param="q", endpoint_host="10.73.0.9:3000")

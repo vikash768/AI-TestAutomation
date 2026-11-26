@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import parse_qsl, urlsplit
 
 from qaplatform.records import FindingRecord, fingerprint
 
@@ -24,6 +25,32 @@ CATEGORY = "security"
 # ZAP riskcode (string) -> our severity
 _ZAP_RISK = {"3": "high", "2": "medium", "1": "low", "0": "info"}
 _ZAP_CONF = {"3": 0.9, "2": 0.75, "1": 0.5, "0": 0.3}
+
+_SECRET_HEADER = re.compile(r"(?im)^(authorization|cookie|set-cookie|x-api-key|proxy-authorization|x-auth-token)\s*:.*$")
+
+
+def _redact(text: str) -> str:
+    """Never carry a live credential into a finding's evidence (it flows to Grafana)."""
+    return _SECRET_HEADER.sub(lambda m: f"{m.group(1)}: [redacted]", text or "")
+
+
+def _route_path(uri: str) -> str:
+    """Reduce a scan URL (http://<container-ip>:<port>/p?a=1&b=2) to a stable path + sorted query-keys
+    form (/p?a&b). The per-run container IP and random query *values* must not change the fingerprint,
+    or cross-run dedup and Grafana trends break. The full URI is kept in evidence."""
+    if not uri:
+        return "(sandbox)"
+    try:
+        u = urlsplit(uri)
+    except Exception:
+        return uri
+    if u.scheme or u.netloc:
+        path, qs = (u.path or "/"), u.query
+    else:  # already a bare path
+        path, _, qs = uri.partition("?")
+        path = path or "/"
+    keys = sorted({k for k, _ in parse_qsl(qs)}) if qs else []
+    return path + ("?" + "&".join(keys) if keys else "")
 
 
 def _mk(kind, route, sev, title, desc, observed, ref, conf, evidence, confirmed) -> FindingRecord:
@@ -61,21 +88,29 @@ def normalize_zap(report: dict | str) -> list[FindingRecord]:
             name = a.get("name") or a.get("alert") or f"ZAP {a.get('pluginid')}"
             cwe = a.get("cweid")
             ref = f"ZAP {a.get('pluginid')}" + (f" / CWE-{cwe}" if cwe and str(cwe) != "-1" else "") + (f" / {a.get('reference','').splitlines()[0]}" if a.get("reference") else "")
-            instances = a.get("instances", []) or [{}]
-            inst = instances[0]
-            route = inst.get("uri") or site.get("@name") or "(sandbox)"
-            ev = [{"type": "requests", "items": [{
-                "method": inst.get("method"), "url": inst.get("uri"),
-                "param": inst.get("param"), "attack": inst.get("attack"), "status": "see evidence"}]}]
-            req = (inst.get("request-header", "") + inst.get("request-body", "")).strip()
-            resp = (inst.get("response-header", "") + inst.get("response-body", "")).strip()
-            if req or resp:
-                ev.append({"type": "console", "messages": [f"REQUEST:\n{req[:1500]}", f"RESPONSE:\n{resp[:1500]}"]})
-            # ZAP active alerts at Medium+ confidence are reproduced exploits; Low confidence stays review.
-            confirmed = str(a.get("confidence", "")) in ("2", "3")
-            out.append(_mk("zap-" + str(a.get("pluginid")), route, sev, f"{name} at {inst.get('param') or route}",
-                           re.sub("<[^>]+>", "", a.get("desc", ""))[:400], f"ZAP active scan: {name} (param {inst.get('param')!r}, payload {inst.get('attack')!r})",
-                           ref, conf, ev, confirmed))
+            desc = re.sub("<[^>]+>", "", a.get("desc", ""))[:400]
+            # ONE finding per instance (per-endpoint ground truth), not just instances[0].
+            for inst in (a.get("instances", []) or [{}]):
+                uri = inst.get("uri") or site.get("@name") or "(sandbox)"
+                route = _route_path(uri)
+                param = inst.get("param") or ""
+                attack = inst.get("attack") or ""
+                ev = [{"type": "requests", "items": [{
+                    "method": inst.get("method"), "url": uri,
+                    "param": param, "attack": attack, "status": "see evidence"}]}]
+                req = _redact((inst.get("request-header", "") + inst.get("request-body", "")).strip())
+                resp = _redact((inst.get("response-header", "") + inst.get("response-body", "")).strip())
+                if req or resp:
+                    ev.append({"type": "console", "messages": [f"REQUEST:\n{req[:1500]}", f"RESPONSE:\n{resp[:1500]}"]})
+                # Only an ACTIVE hit (a payload was sent and the rule fired) at Medium+ confidence is a
+                # reproduced exploit -> problem. A passive alert (missing CSP/CORS/header, no payload)
+                # is a misconfiguration -> review, never the headline, even at high confidence.
+                active = bool(attack)
+                confirmed = active and str(a.get("confidence", "")) in ("2", "3")
+                observed = (f"ZAP active scan: {name} (param {param!r}, payload {attack!r})" if active
+                            else f"ZAP passive: {name} (misconfiguration, no payload)")
+                out.append(_mk(f"zap-{a.get('pluginid')}-{param}", route, sev,
+                               f"{name} at {param or route}", desc, observed, ref, conf, ev, confirmed))
     return _dedup(out)
 
 
@@ -93,18 +128,25 @@ def normalize_nuclei(jsonl: str) -> list[FindingRecord]:
         sev = (info.get("severity") or "info").lower()
         if sev not in ("critical", "high", "medium", "low", "info"):
             sev = "info"
-        route = r.get("matched-at") or r.get("host") or r.get("url") or "(sandbox)"
+        uri = r.get("matched-at") or r.get("host") or r.get("url") or "(sandbox)"
+        route = _route_path(uri)
         cwes = (info.get("classification", {}) or {}).get("cwe-id") or []
         cve = (info.get("classification", {}) or {}).get("cve-id") or []
         ref = f"Nuclei {r.get('template-id')}" + (f" / {', '.join(cwes)}" if cwes else "") + (f" / {', '.join(cve)}" if cve else "")
         param = r.get("fuzzing_parameter") or ""
-        ev = [{"type": "requests", "items": [{"method": "", "url": route, "param": param}]}]
+        ev = [{"type": "requests", "items": [{"method": "", "url": uri, "param": param}]}]
         if r.get("request") or r.get("response"):
-            ev.append({"type": "console", "messages": [f"REQUEST:\n{str(r.get('request',''))[:1500]}", f"RESPONSE:\n{str(r.get('response',''))[:1500]}"]})
+            ev.append({"type": "console", "messages": [f"REQUEST:\n{_redact(str(r.get('request','')))[:1500]}", f"RESPONSE:\n{_redact(str(r.get('response','')))[:1500]}"]})
         if r.get("curl-command"):
-            ev.append({"type": "console", "messages": [f"repro: {r['curl-command']}"]})
-        # a DAST/fuzzing hit with a matcher that fired is a reproduced finding.
-        confirmed = bool(r.get("is_fuzzing_result") or r.get("matcher-status")) and sev in ("critical", "high", "medium")
+            ev.append({"type": "console", "messages": [f"repro: {_redact(r['curl-command'])}"]})
+        # A DAST fuzzing hit (is_fuzzing_result) is a reproduced injection -> confirmed. A plain
+        # matcher-status is also true for tech/version-detection templates (info), which must NOT be
+        # booked as a problem; confirm a non-DAST match only when it is a real exposure at Medium+.
+        tid = str(r.get("template-id") or "").lower()
+        is_dast = bool(r.get("is_fuzzing_result"))
+        is_exposure = (bool(r.get("matcher-status")) and sev in ("critical", "high", "medium")
+                       and not any(t in tid for t in ("detect", "tech", "version", "fingerprint")))
+        confirmed = is_dast or is_exposure
         conf = {"critical": 0.9, "high": 0.85, "medium": 0.7, "low": 0.5, "info": 0.4}[sev]
         out.append(_mk("nuclei-" + str(r.get("template-id")), route, sev,
                        f"{info.get('name') or r.get('template-id')} at {param or route}",
@@ -129,6 +171,7 @@ def normalize_sqlmap(log_text: str, route: str = "(sandbox)") -> list[FindingRec
     finding. We never dump data, so the proof is the confirmed injection vector, not extracted rows."""
     out: list[FindingRecord] = []
     text = log_text or ""
+    route = _route_path(route)
     # the REST /log surface may deliver messages JSON-escaped; normalize both.
     for m in _SQLMAP_BLOCK.finditer(text):
         param = m.group("param").strip()
