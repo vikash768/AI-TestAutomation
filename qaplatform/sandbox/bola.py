@@ -24,7 +24,11 @@ from qaplatform.sandbox.identities import Identity
 RequestFn = Callable[[str, str, dict], "tuple[int, str, dict]"]
 
 # Keys dropped before signing a body — volatile fields that differ per-request but not per-identity.
-_VOLATILE = re.compile(r"(updated_at|modified|timestamp|etag|nonce|csrf|_time|request_id|trace)", re.I)
+# Both snake_case and camelCase (Sequelize/ORMs emit createdAt/updatedAt), or a basket that differs
+# only by its timestamps between the owner's and attacker's read would be a false negative.
+_VOLATILE = re.compile(
+    r"(created_?at|updated_?at|modified|timestamp|etag|nonce|csrf|_time|request_id|trace|expires?_?at)",
+    re.I)
 
 
 @dataclass

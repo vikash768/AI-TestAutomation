@@ -32,7 +32,7 @@ def test_sandbox_closure_imports_without_third_party_packages():
                   "qaplatform.sandbox.base", "qaplatform.sandbox.canary",
                   "qaplatform.sandbox.normalize", "qaplatform.sandbox.bola",
                   "qaplatform.sandbox.run", "qaplatform.sandbox.identities",
-                  "qaplatform.sandbox.two_vantage"):
+                  "qaplatform.sandbox.two_vantage", "qaplatform.sandbox.vm_run"):
             importlib.import_module(m)
         print("OK")
     """)

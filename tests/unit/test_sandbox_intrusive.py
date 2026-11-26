@@ -115,3 +115,14 @@ def test_scope_lock_rejects_off_host():
     cfg = _cfg([ObjectEndpoint("GET", "http://evil.example.com/api/orders/1", object_id="1")])
     with pytest.raises(RuntimeError):
         run_bola(req, cfg)
+
+
+# ---- BOLA volatile-field stripping (camelCase, for Juice Shop / Sequelize) ----
+def test_bola_body_signature_ignores_camelcase_timestamps():
+    from qaplatform.sandbox.bola import body_signature
+    owner_read = '{"id":42,"items":[1,2],"createdAt":"2026-11-26T10:00:00Z","updatedAt":"2026-11-26T10:00:00Z"}'
+    attacker_read = '{"id":42,"items":[1,2],"createdAt":"2026-11-26T10:05:11Z","updatedAt":"2026-11-26T10:05:12Z"}'
+    # same object, different timestamps -> same signature -> BOLA match is not missed
+    assert body_signature(owner_read) == body_signature(attacker_read)
+    # a genuinely different object still differs
+    assert body_signature(owner_read) != body_signature('{"id":99,"items":[7],"createdAt":"x"}')
