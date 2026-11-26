@@ -140,6 +140,25 @@ self-modifies. Provisioning-time controls passed: default-bridge probe CONNECTED
 - Before the cut, the same command must report `isolated: false` (prov0 still has internet) — that is the
   positive control proving vantage A can see egress.
 
+### Proof record — host `pods365`, 2026-11-26 (re-run anytime: `scripts/sandbox-proof.sh`)
+| Test | Result |
+|---|---|
+| Positive control (pre-cut, prov0 live) | gate `isolated:false` via vantage A — `public-host-v4`, `dns-egress` reachable; all `10.73.0.1` host ports (22/80/15433/5434 — listening + ufw-allowed) BLOCKED by the seal |
+| Host gate after cut | exactly one NIC (`sandbox-sealed`); `sandbox-prov` undefined; guest agent up in ~10 s |
+| Gate post-cut | `isolated:true` — A (guest main netns) 11/11 blocked, B (docker `--internal`) 11/11 blocked |
+| **Adversarial guest** (root adds default route via host + spoofed src `10.99.0.5`) | gate still `isolated:true` (host seal, not the guest's missing route, does the blocking); spoofed probes to `1.1.1.1:443` and host `:22` blocked; `iifname "virbr-sbx"` drops forward=4 / input=4 (the subnet belt can't match a spoofed source — the interface rules are proven independently). Host `rp_filter` = 2 (loose), so spoofed packets genuinely reached the rules |
+| **Negative test** (hot-added real NAT NIC) | gate **refused** (`public-host-v4`, `lan-gw`, `lan-host-ssh` reachable); host gate saw 2 NICs; restored afterwards |
+| Final | sealed, one NIC, gate `isolated:true` |
+
+Notes: `br_netfilter` is not loaded on this host. With no guest route, a few SYNs per run land in the
+**forward** chain rather than input — all dropped, attribution still open. Guest IPv6 is held off by a
+netplan `link-local: []` file (`/etc/netplan/60-sandbox-sealed.yaml`) with cloud-init network management
+disabled; systemd-networkd otherwise re-enables link-local IPv6 at boot despite the sysctl.
+
+Provisioning gotchas seen: first-boot `unattended-upgrades` holds the dpkg lock (use
+`-o DPkg::Lock::Timeout=900`); never hand-copy a binary payload into a paste — generate the paste file
+from the commit and verify its sha256 (a hand-copied base64 blob failed with `invalid input`).
+
 ### Negative test (prove it fails closed)
 Hot-add a NAT NIC (`virsh attach-interface … --source default --live`): real egress appears, and the
 guest-main-netns canary MUST now raise `IsolationFailure`. Detach to restore. Only once that holds
