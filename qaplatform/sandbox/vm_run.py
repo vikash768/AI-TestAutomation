@@ -277,13 +277,16 @@ def run(rid: str, profile: dict, out_dir: Path, docker: Docker, host_targets: li
             total = 0
             for i, (method, path, body, param) in enumerate(profile.get("sqlmap", [])):
                 url = base + path
-                argv = build_sqlmap_argv(url, param=param, data=body, method=(method if method != "GET" else ""),
-                                         dbms=profile.get("sqlmap_dbms", ""), out_dir="/out",
+                od = f"/out/t{i}"   # per-target dir: two targets share the same host, so a single
+                argv = build_sqlmap_argv(url, param=param, data=body,  # /out dir would clobber the first
+                                         method=(method if method != "GET" else ""),
+                                         dbms=profile.get("sqlmap_dbms", ""), out_dir=od,
                                          endpoint_host=f"{tip}:{profile['port']}")
-                docker.run_oneshot(net, "qa/sqlmap:local", argv, mounts=[f"{sd}:/out:rw"],
-                                   entrypoint="sqlmap", timeout=profile.get("sqlmap_timeout", 900))
-                logs = list(sd.glob(f"{tip}/log")) + list(sd.glob("*/log"))
+                rc, so, se = docker.run_oneshot(net, "qa/sqlmap:local", argv, mounts=[f"{sd}:/out:rw"],
+                                                entrypoint="sqlmap", timeout=profile.get("sqlmap_timeout", 900))
+                logs = list((sd / f"t{i}").glob("*/log"))
                 text = logs[0].read_text() if logs else ""
+                (sd / f"t{i}-stdout.txt").write_text(((so or "")[-6000:]) + "\n--STDERR--\n" + ((se or "")[-2000:]))
                 sf = normalize_sqlmap(text, route=path)
                 findings += sf
                 total += len(sf)
