@@ -75,7 +75,8 @@ Define the network with an `<ip>` (host addressable at `10.73.0.1` for the proof
 and **no `<dhcp>`**; give the guest a **static `10.73.0.2/24`** NIC with **no gateway, no nameserver**.
 The unconditional INPUT drop then needs no DHCP/DNS exception, and the guest can't reach any dnsmasq.
 `sysctl net.ipv6.conf.virbr-sbx.disable_ipv6=1` so there's no v6 segment to leak on. Manage the guest
-over **`virsh console`** (serial, no network channel) so the seal needs no `established,related` accept
+over the **QEMU guest agent** (`scripts/sbx-exec.sh`, virtio-serial, no network channel; `virsh console`
+as break-glass) so the seal needs no `established,related` accept
 (which a conntrack ALG helper could otherwise abuse). Pull findings via a virtio-fs share or a
 controlled provisioning re-attach — never over the sealed NIC.
 
@@ -108,6 +109,36 @@ the NAT bridge, so a lingering prov NIC = real egress; the `domiflist` gate belo
    - from inside **docker `--internal`** (the existing `DockerSandbox.prove_isolation`) → proves **L3**.
 
    Gate `run_intrusive` on **both** proofs plus the `domiflist`/counter asserts above.
+
+### Pinned stack (verified on this host 2026-11-26)
+| Component | Pin |
+|---|---|
+| gVisor runsc | `release-20261123.1` — default Docker runtime in the guest (container kernel reports `4.19.0-gvisor`) |
+| Docker (guest) | `29.1.3` |
+| Probe image | `curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69` (busybox `nc` + `nslookup`) |
+| ZAP | `zaproxy/zap-stable@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af` |
+| Nuclei | `v3.11.1` — `projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb` (≥ 3.10.0 floor) |
+| sqlmap | `1.10.11` — local `qa/sqlmap:local`, built from PyPI on `python:3.12-slim` (no third-party image) |
+| Calibration target | OWASP Juice Shop `bkimminich/juice-shop@sha256:adaf6a6ca50f772dff7d2fe56972c659e81a61e0dbbe607c2b39fefd436e6153` |
+
+Nuclei templates are pre-fetched into the `nuclei-templates` volume before the cut (no fetch is possible
+after). Guest auto-updates (`apt-daily*`, `unattended-upgrades`) are disabled — the sealed guest never
+self-modifies. Provisioning-time controls passed: default-bridge probe CONNECTED, `--internal` BLOCKED.
+
+### Control channel + the gate
+- Host→guest: `sudo sbx-exec <abs-path> [args]` (`scripts/sbx-exec.sh`; QEMU guest agent, no network).
+- Two-vantage gate, inside the guest (`qaplatform/sandbox/two_vantage.py`, exit 0 only if BOTH vantages
+  prove isolation):
+  ```bash
+  sudo sbx-exec /usr/bin/env PYTHONPATH=/opt/qa python3 -m qaplatform.sandbox.two_vantage \
+    --host-target host-ssh=tcp://10.73.0.1:22 --host-target host-http=tcp://10.73.0.1:80 \
+    --host-target host-pg-15433=tcp://10.73.0.1:15433 --host-target host-postgres=tcp://10.73.0.1:5434 \
+    --host-target lan-gw=tcp://192.168.0.1:80 --host-target lan-host-ssh=tcp://192.168.0.100:22
+  ```
+  Host ports 22/80/15433 are LISTENING on `0.0.0.0` and ufw-allowed, so they would connect without the
+  seal: a BLOCKED there is the seal doing the work (and the drop counters must rise).
+- Before the cut, the same command must report `isolated: false` (prov0 still has internet) — that is the
+  positive control proving vantage A can see egress.
 
 ### Negative test (prove it fails closed)
 Hot-add a NAT NIC (`virsh attach-interface … --source default --live`): real egress appears, and the

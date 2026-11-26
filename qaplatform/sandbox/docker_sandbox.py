@@ -26,7 +26,7 @@ from qaplatform.sandbox.canary import run_isolation_preflight
 
 # Small curl-capable image for the canary probe + generic exec. Pulled via the HOST network before
 # the container attaches to the internal net. In an air-gapped prod host this must be pre-seeded.
-PROBE_IMAGE = "curlimages/curl:8.11.1"
+PROBE_IMAGE = "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69"
 
 
 def _docker(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
