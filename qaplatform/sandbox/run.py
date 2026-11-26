@@ -87,30 +87,29 @@ def build_sqlmap_options(param: str, cookie: str = "", headers: str = "", dbms: 
 
 def build_sqlmap_argv(url: str, *, param: str = "", data: str = "", method: str = "",
                       cookie: str = "", headers: str = "", dbms: str = "", out_dir: str = "/out",
-                      endpoint_host: str = "") -> list[str]:
+                      endpoint_host: str = "", ignore_code: str = "", level: int = 3) -> list[str]:
     """One-shot sqlmap CLI argv (preferred over the REST API: it writes the canonical injection block
     to <out_dir>/<host>/log, which normalize_sqlmap already parses). Refuses off-target hosts and any
-    non-read-only option. No leading 'sqlmap' (image entrypoint provides it)."""
+    non-read-only option. No leading 'sqlmap' (image entrypoint provides it).
+
+    Notes from real Juice Shop runs:
+      * NO `--smart`: it skips a parameter after a weak heuristic, which misses the product-search
+        injection (whose probes return 500s — i.e. the query IS breaking). Full BEUT tests all params.
+      * `--ignore-code` lets sqlmap keep testing an endpoint that returns an expected non-200 (the login
+        returns 401 for wrong credentials; the email field is still injectable through it).
+      * level 3 reaches more injection points (e.g. a value inside a JSON body)."""
     if endpoint_host:
         from urllib.parse import urlsplit
         h = urlsplit(url).netloc
         if h and endpoint_host not in h:
             raise ValueError(f"sqlmap url host {h!r} is not the sandbox endpoint {endpoint_host!r}")
     opts = {"url": url, "technique": "BEUT"}
-    if method:
-        opts["method"] = method
-    if data:
-        opts["data"] = data
-    if param:
-        opts["testParameter"] = param
-    if cookie:
-        opts["cookie"] = cookie
-    if headers:
-        opts["headers"] = headers
-    if dbms:
-        opts["dbms"] = dbms
+    for k, v in (("method", method), ("data", data), ("testParameter", param),
+                 ("cookie", cookie), ("headers", headers), ("dbms", dbms)):
+        if v:
+            opts[k] = v
     _assert_sqlmap_safe(opts)   # structural no-dump / read-only / allowlist guarantee
-    argv = ["-u", url, "--technique=BEUT", "--level=2", "--risk=1", "--batch", "--smart",
+    argv = ["-u", url, "--technique=BEUT", f"--level={int(level)}", "--risk=1", "--batch",
             "--flush-session", "--disable-coloring", "--answers=crack=N,dict=N",
             f"--output-dir={out_dir}"]
     if method:
@@ -125,6 +124,8 @@ def build_sqlmap_argv(url: str, *, param: str = "", data: str = "", method: str 
         argv += ["--headers", headers]
     if dbms:
         argv.append(f"--dbms={dbms}")
+    if ignore_code:
+        argv.append(f"--ignore-code={ignore_code}")
     return argv
 
 

@@ -140,10 +140,11 @@ JUICE_SHOP = {
         "/api/Feedbacks",
         "/metrics",
     ],
-    # (method, path, body-or-"", param) sqlmap confirm targets — read-only, never dumped
+    # (method, path, body-or-"", param, ignore_code) sqlmap confirm targets — read-only, never dumped.
+    # login returns 401 for wrong creds, so sqlmap must ignore 401 to test the email field through it.
     "sqlmap": [
-        ("GET", "/rest/products/search?q=apple", "", "q"),
-        ("POST", "/rest/user/login", '{"email":"a@a.a","password":"x"}', "email"),
+        ("GET", "/rest/products/search?q=apple", "", "q", ""),
+        ("POST", "/rest/user/login", '{"email":"a@a.a","password":"x"}', "email", "401"),
     ],
     "sqlmap_dbms": "sqlite",
 }
@@ -275,13 +276,15 @@ def run(rid: str, profile: dict, out_dir: Path, docker: Docker, host_targets: li
             status_cb(phase="sqlmap", pct=72)
             sd = out_dir / "raw" / "sqlmap"
             total = 0
-            for i, (method, path, body, param) in enumerate(profile.get("sqlmap", [])):
+            for i, spec in enumerate(profile.get("sqlmap", [])):
+                method, path, body, param = spec[0], spec[1], spec[2], spec[3]
+                ignore_code = spec[4] if len(spec) > 4 else ""
                 url = base + path
                 od = f"/out/t{i}"   # per-target dir: two targets share the same host, so a single
                 argv = build_sqlmap_argv(url, param=param, data=body,  # /out dir would clobber the first
                                          method=(method if method != "GET" else ""),
                                          dbms=profile.get("sqlmap_dbms", ""), out_dir=od,
-                                         endpoint_host=f"{tip}:{profile['port']}")
+                                         endpoint_host=f"{tip}:{profile['port']}", ignore_code=ignore_code)
                 rc, so, se = docker.run_oneshot(net, "qa/sqlmap:local", argv, mounts=[f"{sd}:/out:rw"],
                                                 entrypoint="sqlmap", timeout=profile.get("sqlmap_timeout", 900))
                 logs = list((sd / f"t{i}").glob("*/log"))
