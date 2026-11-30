@@ -33,7 +33,7 @@ def _alive(beat: dict, max_age: float) -> bool:
     return True
 
 
-def live_platforms(artifacts_dir: Path, max_age: float = 30.0) -> set[str]:
+def live_platforms(artifacts_dir: Path, max_age: float = 30.0, *, host: str = "") -> set[str]:
     """Platforms some worker has claimed recently (each worker rewrites its heartbeat file every few seconds, even mid-run)."""
     out: set[str] = set()
     now = time.time()
@@ -41,6 +41,8 @@ def live_platforms(artifacts_dir: Path, max_age: float = 30.0) -> set[str]:
         try:
             beat = json.loads(f.read_text())
         except Exception:
+            continue
+        if host and beat.get("host") != host:
             continue
         if _alive(beat, max_age):
             out.update(beat.get("platforms", []))

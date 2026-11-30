@@ -190,6 +190,8 @@
     <div class="panel-heading"><h2 id="context-title">Run details</h2></div>
     <dl>
       <div><dt>Project</dt><dd>{{ run.project }}</dd></div>
+      {% set run_device = stats.get('device', {}).get('name') or (run.options or {}).get('device_label') %}
+      {% if run_device %}<div><dt>Test device</dt><dd>{{ run_device }}</dd></div>{% endif %}
       {% if run.live_url and target != run.live_url %}<div><dt>Build path</dt><dd><code>{{ run.live_url }}</code></dd></div>{% endif %}
       {% if run.repo_url %}
       <div><dt>Repository</dt><dd>{{ run.repo_url }}{% if run.commit_sha %}<small>Commit <code>{{ run.commit_sha[:10] }}</code></small>{% endif %}</dd></div>

@@ -61,7 +61,7 @@ def test_macos_tap_reports_unreached_and_no_visible_response_without_false_failu
         Tap("home", _control("Help"), result="foreign", detail="Target app lost foreground"),
     ]
     tests, findings = tap_results(explorer, {})
-    assert [test.status for test in tests] == ["blocked", "blocked", "needs_review", "pass", "blocked"]
+    assert [test.status for test in tests] == ["skipped", "blocked", "needs_review", "pass", "blocked"]
     assert tests[0].observed == "Writes saved data"
     assert tests[1].observed == "Could not restore the parent screen"
     assert len(findings) == 1 and findings[0].status == "needs_review"
@@ -106,7 +106,7 @@ def test_macos_search_probes_restore_exact_value_and_hold_document_fields():
     checks = ActiveChecks(device, explorer, lambda *_args, **_kw: None, "Details")
     checks.inputs()
 
-    assert [test.status for test in checks.tests] == ["blocked", "blocked", "pass"]
+    assert [test.status for test in checks.tests] == ["skipped", "blocked", "pass"]
     assert device.calls == [("Search", "A" * 300), ("Search", "original query")]
     assert device.value["Search"] == "original query"
     assert checks.tests[-1].cleanup == "Original value restored and verified"

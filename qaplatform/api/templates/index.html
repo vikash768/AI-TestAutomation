@@ -58,10 +58,9 @@
           <label for="live_url">Live URL</label>
           <input type="url" id="live_url" name="live_url" required value="{{ defaults.web.live_url }}" placeholder="https://app.example.com">
         </div>
-        <div class="setup-field" data-for="source-assisted">
+        <div class="setup-field" data-for="web">
           <label for="repo_url">Repository URL or local path</label>
           <textarea id="repo_url" name="repo_url" rows="1" required placeholder="https://github.com/org/frontend.git"></textarea>
-          <small data-for="native-source" hidden>Enter the app source first. Add its optional backend source on the next line.</small>
         </div>
         <div class="setup-field" data-for="scoped-backend" hidden>
           <label for="backend_repo_url">Backend Git URL</label>
@@ -87,13 +86,33 @@
           <label for="app_path" id="app_path_label">App build path or installed app ID</label>
           <input type="text" id="app_path" name="app_path" placeholder="/path/to/app.ipa or com.example.app" disabled>
           <small id="macos-path-help" data-for="macos-device" hidden>Use a .app or .dmg path on the Mac worker, or enter the app’s bundle ID.</small>
+          <small id="ios-path-help" data-for="ios-device" hidden>Use a Simulator .app or a signed device build. An installed app can be selected by bundle ID.</small>
+        </div>
+        <div class="setup-field" data-for="mobile-device" hidden>
+          <label for="mobile_form_factor">Screen type</label>
+          <select id="mobile_form_factor" disabled>
+            <option value="all">All sizes</option>
+            <option value="phone">Phone</option>
+            <option value="tablet">Tablet</option>
+          </select>
+        </div>
+        <div class="setup-field" data-for="mobile-device" hidden>
+          <label for="mobile_device">Test device</label>
+          <div class="installed-app-picker">
+            <select id="mobile_device" name="device_key" aria-describedby="mobile-device-help" disabled>
+              <option value="">Choose a device</option>
+            </select>
+            <button type="button" id="refresh-mobile-devices">Refresh</button>
+          </div>
+          <input id="mobile_device_host" type="hidden" name="device_host" disabled>
+          <small id="mobile-device-help" role="status"></small>
         </div>
         <div class="setup-field" data-for="git">
           <label for="branch">Branch <span class="field-qualifier">Optional</span></label>
           <input type="text" id="branch" name="branch" placeholder="main">
         </div>
         <div class="setup-field" data-for="git">
-          <label for="github_token">Git access token <span class="field-qualifier" data-for="source-assisted">Optional</span></label>
+          <label for="github_token">Git access token <span class="field-qualifier" data-for="web">Optional</span></label>
           <input type="password" id="github_token" name="github_token" autocomplete="new-password">
         </div>
       </div>
@@ -163,12 +182,9 @@
       <details class="setup-options">
         <summary>Test options</summary>
         <div class="disclosure-body setup-option-list">
-          <label class="setup-toggle" data-for="source-assisted">
+          <label class="setup-toggle" data-for="web">
             <input type="checkbox" name="llm_intent" value="true" checked>
-            <span><strong>LLM-assisted intent</strong>
-              <small data-for="web">Summarise page intent from source code.</small>
-              <small data-for="native-source" hidden>Describe screens and plan journeys from code, screen text and control labels. Safety rules govern actions.</small>
-            </span>
+            <span><strong>LLM-assisted intent</strong><small>Summarise page intent from source code.</small></span>
           </label>
           <label class="setup-toggle" data-for="interactions">
             <input type="checkbox" name="phase2" value="true" checked>
@@ -180,28 +196,14 @@
             <input type="checkbox" name="clean_start" value="true" disabled>
             <span><strong>Clean start</strong><small>Clears the app's data on the device before testing.</small></span>
           </label>
-          <label class="setup-toggle" data-for="native-source" hidden>
-            <input type="checkbox" name="journeys" value="true" checked disabled>
-            <span><strong>Full journeys with QA test data</strong><small>Fill and submit forms with QA values, verify outcomes and clean up this run's records.</small></span>
-          </label>
-          <label class="setup-toggle" data-for="native-source" hidden>
-            <input type="checkbox" name="remote_qa_data" value="true" disabled>
-            <span><strong>Allow backend QA records</strong><small>Lets journeys upload or sync QA data. Leftover records are included in the report.</small></span>
-          </label>
-          <div class="setup-field option-number" data-for="source-assisted">
-            <label for="max_pages" id="max_pages_label">Max pages to explore</label>
+          <div class="setup-field option-number" data-for="web">
+            <label for="max_pages">Max pages to explore</label>
             <input type="number" id="max_pages" name="max_pages" value="{{ defaults.web.max_pages }}" min="1" max="500">
           </div>
-          <div data-for="backend-test" hidden>
-            <label class="setup-toggle">
-              <input type="checkbox" name="load_test" value="true" id="load_test" {{ 'checked' if defaults.load_test.enabled }} disabled>
-              <span><strong>Backend API load test</strong><small>Sends bounded GET requests using the configured limits.</small><small data-for="scoped-backend" hidden>Set the base URL under API assertion.</small></span>
-            </label>
-            <div class="setup-field" data-for="native-source">
-              <label for="load_test_base_url">Backend API base URL <span class="field-qualifier">Optional</span></label>
-              <input type="url" id="load_test_base_url" name="load_test_base_url" value="{{ defaults.load_test.base_url }}" placeholder="https://api.example.com" disabled>
-            </div>
-          </div>
+          <label class="setup-toggle" data-for="scoped-backend" hidden>
+            <input type="checkbox" name="load_test" value="true" id="load_test" disabled>
+            <span><strong>Backend API load test</strong><small>Sends bounded GET requests using the configured limits. Set the base URL under API assertion.</small></span>
+          </label>
           <p class="setup-note" data-for="web">Browser checks intercept writes during guarded interactions. Sign-in, token refresh and logout can reach the server. Tests open and cancel destructive confirmation dialogs.</p>
           <p class="setup-note" data-for="device" hidden>Start the host worker with <code>make app-worker-start</code>. Exploration holds back actions that appear to modify data, sign out, or leave the app. Field probes restore prior values.</p>
         </div>
@@ -222,10 +224,16 @@
   const form = document.getElementById("run-form");
   const platform = document.getElementById("platform");
   const testMode = document.getElementById("test_mode");
+  const repo = document.getElementById("repo_url");
   const appPath = document.getElementById("app_path");
   const installedApp = document.getElementById("installed_app");
   const refreshInstalledApps = document.getElementById("refresh-installed-apps");
   const installedAppHelp = document.getElementById("installed-app-help");
+  const mobileDevice = document.getElementById("mobile_device");
+  const mobileDeviceHost = document.getElementById("mobile_device_host");
+  const mobileFormFactor = document.getElementById("mobile_form_factor");
+  const mobileDeviceHelp = document.getElementById("mobile-device-help");
+  const refreshMobileDevices = document.getElementById("refresh-mobile-devices");
   const apkFile = document.getElementById("apk_file");
   const clearApk = document.getElementById("clear-apk");
   const loadTest = document.getElementById("load_test");
@@ -238,49 +246,36 @@
   const apiExpectedValue = document.getElementById("api_expected_value");
   const apiToken = document.getElementById("api_token");
   const apiInputs = [apiPath, apiExpectedStatus, apiJsonField, apiExpectedValue, apiToken];
-  const hasModes = value => value === "android" || value === "macos";
-  const modePreferences = {android: "frontend", macos: "frontend"};
-  const loadPreferences = {android: false, macos: false, other: loadTest.checked};
+  const isMobile = value => value === "android" || value === "ios";
+  const modePreferences = new Map();
+  const loadPreferences = new Map();
+  const mobileCatalogs = new Map(["android", "ios"].map(value => [value, {
+    state: "idle", devices: [], formFactor: "all", selection: "", host: "", message: "",
+  }]));
   const regions = form.querySelectorAll("[data-for]");
-  const defaultFields = ["live_url", "email", "max_pages"];
-  const appPaths = new Map();
-  const macInputs = [
+  const draftInputs = [
     ...["backend_repo_url", "branch", "github_token", "email", "password"].map(id => document.getElementById(id)),
-    uiPath, uiExpectedText, apiBaseUrl, ...apiInputs,
+    appPath, uiPath, uiExpectedText, apiBaseUrl, ...apiInputs,
   ];
-  const macDrafts = new Map();
+  const drafts = new Map();
   const appLabels = {
     android: ["APK path or installed package ID", "artifacts/builds/app-release.apk or com.example.app"],
-    ios: ["App build path or installed app ID", "/path/to/app.ipa or com.example.app"],
+    ios: ["iOS build path or installed app ID", "/path/to/app.app, /path/to/app.ipa or com.example.app"],
     macos: ["App path or bundle ID", "/Applications/My App.app or com.example.app"],
   };
   let appListState = "idle";
   let current = "web";
 
   function applyDefaults(next) {
-    const changingMac = (current === "macos") !== (next === "macos");
-    for (const name of defaultFields) {
-      if (changingMac && name === "email") continue;
-      const input = document.getElementById(name);
-      if (input.value === String(defaults[current]?.[name] ?? "")) {
-        input.value = defaults[next]?.[name] ?? "";
-      }
-    }
-    if (changingMac) {
-      macDrafts.set(current === "macos", macInputs.map(input => input.value));
-      const draft = macDrafts.get(next === "macos");
-      macInputs.forEach((input, i) => {
-        input.value = draft?.[i] ?? (input.id === "email" ? defaults[next]?.email || "" : "");
-      });
-    }
-    appPaths.set(current, appPath.value);
-    appPath.value = appPaths.get(next) ?? (next === "macos" ? "" : defaults[next]?.app_path || "");
-    if (hasModes(current)) modePreferences[current] = testMode.value;
-    if (hasModes(next)) testMode.value = modePreferences[next];
-    const previousLoadGroup = hasModes(current) ? current : "other";
-    const nextLoadGroup = hasModes(next) ? next : "other";
-    loadPreferences[previousLoadGroup] = loadTest.checked;
-    loadTest.checked = loadPreferences[nextLoadGroup];
+    drafts.set(current, draftInputs.map(input => input.value));
+    const draft = drafts.get(next);
+    draftInputs.forEach((input, i) => {
+      input.value = draft?.[i] ?? defaults[next]?.[input.name] ?? "";
+    });
+    modePreferences.set(current, testMode.value);
+    testMode.value = modePreferences.get(next) ?? "frontend";
+    loadPreferences.set(current, loadTest.checked);
+    loadTest.checked = loadPreferences.get(next) ?? false;
     current = next;
   }
 
@@ -317,33 +312,94 @@
     }
   }
 
+  async function loadMobileDevices(value) {
+    const catalog = mobileCatalogs.get(value);
+    if (!catalog || catalog.state === "loading") return;
+    catalog.state = "loading";
+    if (platform.value === value) showMobileDevices(value);
+    try {
+      const response = await fetch(`/api/mobile/devices/${value}`, {cache: "no-store"});
+      if (!response.ok) throw new Error("Device discovery failed");
+      const {available, devices, host, message} = await response.json();
+      if (catalog.host && catalog.host !== host) catalog.selection = "";
+      catalog.host = host;
+      catalog.devices = devices;
+      catalog.message = message;
+      catalog.state = available ? "ready" : "unavailable";
+    } catch {
+      catalog.state = "unavailable";
+      catalog.message = "The device list is unavailable. Start the native worker and refresh.";
+    } finally {
+      sync();
+    }
+  }
+
+  function showMobileDevices(value) {
+    const catalog = mobileCatalogs.get(value);
+    mobileFormFactor.value = catalog.formFactor;
+    const devices = catalog.state === "ready"
+      ? catalog.devices.filter(device => catalog.formFactor === "all" || device.form_factor === catalog.formFactor) : [];
+    const virtual = document.createElement("optgroup");
+    virtual.label = value === "android" ? "Android emulators" : "iOS simulators";
+    const physical = document.createElement("optgroup");
+    physical.label = "Physical devices";
+    const stateLabels = {ready: "Ready", stopped: "Starts with run", booting: "Starting", offline: "Offline", unauthorized: "Authorize USB debugging"};
+    const sizes = {phone: "Phone", tablet: "Tablet"};
+    const deviceLabel = device => device.kind === "emulator" ? device.name.replaceAll("_", " ") : device.name;
+    const labelCounts = new Map();
+    for (const device of devices) {
+      const key = [device.kind, deviceLabel(device), device.version].join("|");
+      labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+    }
+    for (const device of devices) {
+      const name = deviceLabel(device);
+      const uniqueId = labelCounts.get([device.kind, name, device.version].join("|")) > 1 ? device.key.split(":").slice(1).join(":") : "";
+      const label = [name, sizes[device.form_factor], device.version, uniqueId, stateLabels[device.state] || "Unavailable"].filter(Boolean).join(" · ");
+      const option = new Option(label, device.key);
+      option.disabled = !device.selectable;
+      (device.kind === "device" ? physical : virtual).append(option);
+    }
+    mobileDevice.replaceChildren(new Option("Choose a device", ""), ...[virtual, physical].filter(group => group.childElementCount));
+    mobileDevice.value = devices.some(device => device.selectable && device.key === catalog.selection) ? catalog.selection : "";
+    mobileDeviceHost.value = catalog.host;
+    refreshMobileDevices.disabled = catalog.state === "loading";
+    if (catalog.state === "loading") {
+      mobileDeviceHelp.textContent = "Loading devices from the native worker…";
+    } else if (catalog.state === "unavailable") {
+      mobileDeviceHelp.textContent = catalog.message;
+    } else if (devices.some(device => device.selectable)) {
+      mobileDeviceHelp.textContent = "Start run boots the selected emulator or simulator when needed.";
+    } else {
+      mobileDeviceHelp.textContent = "No test device is ready for this screen type. Check the worker or choose another size.";
+    }
+  }
+
   function sync() {
     if (platform.value !== current) applyDefaults(platform.value);
     const android = platform.value === "android";
+    const ios = platform.value === "ios";
     const macos = platform.value === "macos";
     const web = platform.value === "web";
-    const scoped = hasModes(platform.value);
+    const scoped = !web;
     const backend = scoped && testMode.value !== "frontend";
-    const device = !web && (!scoped || testMode.value !== "backend");
-    const nativeSource = !web && !scoped;
+    const device = scoped && testMode.value !== "backend";
     const macosDevice = macos && device;
+    const mobile = isMobile(platform.value) && device;
     const uploading = android && device && apkFile.files.length > 0;
     const apiAssertion = backend && apiInputs.some(input => input.value.trim() !== "");
     const visible = {
       web,
       scoped,
       device,
-      git: !scoped || backend,
+      git: web || backend,
       interactions: web || device,
-      "source-assisted": !scoped,
       "scoped-backend": backend,
-      "scoped-device": scoped && device,
+      "scoped-device": device,
       "android-device": android && device,
+      "ios-device": ios && device,
       "macos-device": macosDevice,
-      "mobile-device": device && !macos,
-      "resettable-device": device && !macos,
-      "native-source": nativeSource,
-      "backend-test": nativeSource || backend,
+      "mobile-device": mobile,
+      "resettable-device": mobile,
     };
     for (const region of regions) {
       region.hidden = !visible[region.dataset.for];
@@ -358,6 +414,7 @@
       appPath.placeholder = placeholder;
     }
     if (macosDevice) appPath.setAttribute("aria-describedby", "macos-path-help");
+    else if (ios && device) appPath.setAttribute("aria-describedby", "ios-path-help");
     else appPath.removeAttribute("aria-describedby");
     installedApp.disabled = !macosDevice || appListState !== "ready";
     refreshInstalledApps.disabled = !macosDevice || appListState === "loading";
@@ -365,17 +422,21 @@
       installedApp.value = Array.from(installedApp.options).some(option => option.value === appPath.value) ? appPath.value : "";
       if (appListState === "idle") loadInstalledApps();
     }
+    mobileDevice.required = mobile;
+    if (mobile) {
+      if (mobileCatalogs.get(platform.value).state === "idle") loadMobileDevices(platform.value);
+      else showMobileDevices(platform.value);
+    }
     document.getElementById("project").required = scoped;
     document.getElementById("live_url").required = web;
-    document.getElementById("repo_url").required = !scoped;
+    repo.required = web;
     document.getElementById("backend_repo_url").required = backend;
     document.getElementById("github_token").required = backend;
-    uiExpectedText.required = scoped && device && uiPath.value.trim() !== "";
+    uiExpectedText.required = device && uiPath.value.trim() !== "";
     apiBaseUrl.required = apiAssertion || (backend && loadTest.checked);
     apiPath.required = apiAssertion;
     apiJsonField.required = backend && apiExpectedValue.value.trim() !== "";
     apiExpectedValue.required = backend && apiJsonField.value.trim() !== "";
-    document.getElementById("max_pages_label").textContent = web ? "Max pages to explore" : "Max screens to explore";
   }
 
   platform.addEventListener("change", sync);
@@ -386,6 +447,14 @@
   });
   appPath.addEventListener("input", sync);
   refreshInstalledApps.addEventListener("click", loadInstalledApps);
+  refreshMobileDevices.addEventListener("click", () => loadMobileDevices(platform.value));
+  mobileFormFactor.addEventListener("change", () => {
+    mobileCatalogs.get(platform.value).formFactor = mobileFormFactor.value;
+    showMobileDevices(platform.value);
+  });
+  mobileDevice.addEventListener("change", () => {
+    mobileCatalogs.get(platform.value).selection = mobileDevice.value;
+  });
   loadTest.addEventListener("change", sync);
   for (const input of [uiPath, ...apiInputs]) input.addEventListener("input", sync);
   form.addEventListener("invalid", event => {

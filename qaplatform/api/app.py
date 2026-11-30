@@ -18,8 +18,9 @@ from sqlalchemy.orm import Session
 from qaplatform.app.assertions import validate_api_assertion, validate_ui_assertion
 from qaplatform.app.build import APP_ID_RE
 from qaplatform.app.installed import read_macos_app_inventory
+from qaplatform.app.mobile_catalog import read_mobile_catalog
 from qaplatform.app.uploads import ApkUploadTooLarge, save_apk_upload
-from qaplatform.config import APP_TEST_MODES, SCOPED_APP_PLATFORMS, Settings
+from qaplatform.config import APP_TEST_MODES, MOBILE_PLATFORMS, SCOPED_APP_PLATFORMS, Settings
 from qaplatform.db.models import Component, Finding, ReviewLabel, Run, RunEvent, Test, new_id
 from qaplatform.db.session import init_db, session
 from qaplatform.heartbeat import live_platforms
@@ -83,9 +84,8 @@ def form_defaults() -> dict:
         "repo_url": "", "live_url": env("TARGET_LIVE_URL", env("BASE_URL", "")),
         "email": env("VALID_USER_EMAIL", ""), "max_pages": settings.max_pages}}
     for platform, prefix in (("android", "ANDROID"), ("ios", "IOS"), ("macos", "DESKTOP")):
-        out[platform] = {"repo_url": "", "app_path": "" if platform in SCOPED_APP_PLATFORMS else env(f"{prefix}_APP_PATH", ""),
-                         "email": env(f"{prefix}_USER_EMAIL", ""), "max_pages": settings.macos_max_screens if platform == "macos" else settings.max_screens}
-    out["load_test"] = {"enabled": env("LOAD_TEST_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"), "base_url": env("LOAD_TEST_BASE_URL", "")}
+        out[platform] = {"repo_url": "", "app_path": env(f"{prefix}_APP_PATH", "") if platform == "ios" else "",
+                         "email": env(f"{prefix}_USER_EMAIL", "")}
     return out
 
 
@@ -118,11 +118,19 @@ def macos_apps():
     return JSONResponse(read_macos_app_inventory(settings.artifacts_dir), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/mobile/devices/{platform}")
+def mobile_devices(platform: str):
+    if platform not in MOBILE_PLATFORMS:
+        raise HTTPException(404)
+    return JSONResponse(read_mobile_catalog(settings.artifacts_dir, platform), headers={"Cache-Control": "no-store"})
+
+
 @app.post("/runs")
 def create_run(
     project: str = Form(""), repo_url: str = Form(""), live_url: str = Form(""), email: str = Form(""), password: str = Form(""),
     github_token: str = Form(""), max_pages: int = Form(60), llm_intent: bool = Form(False), phase2: bool = Form(False), branch: str = Form(""),
     platform: str = Form("web"), app_path: str = Form(""), clean_start: bool = Form(False),
+    device_key: str = Form(""), device_host: str = Form(""),
     journeys: bool = Form(False), remote_qa_data: bool = Form(False), load_test: bool = Form(False), load_test_base_url: str = Form(""),
     apk_file: UploadFile | None = File(None),
     test_mode: str | None = Form(None),
@@ -133,9 +141,9 @@ def create_run(
 ):
     if platform not in PLATFORMS:
         raise HTTPException(400, f"platform must be one of {', '.join(PLATFORMS)}")
-    # Older desktop clients sent source without selecting a testing mode.
-    scoped = platform == "android" or (platform == "macos" and (test_mode is not None or not repo_url.strip()))
-    platform_label = "macOS" if platform == "macos" else "Android"
+    # Earlier macOS and iOS clients sent source without a testing mode.
+    scoped = platform == "android" or (platform in SCOPED_APP_PLATFORMS and (test_mode is not None or not repo_url.strip()))
+    platform_label = {"android": "Android", "ios": "iOS", "macos": "macOS"}.get(platform, platform)
     project = project.strip()
     if scoped and not project:
         raise HTTPException(400, f"Project name is required for {platform_label} testing")
@@ -162,11 +170,15 @@ def create_run(
     run_secrets = {}
     if scoped:
         if not backend_only and not target:
-            detail = "Provide an APK file, a build path, or an installed app ID" if platform == "android" else "Choose an installed Mac app or enter a .app path, .dmg path, or bundle ID"
-            raise HTTPException(400, detail)
+            raise HTTPException(400, {
+                "android": "Provide an APK file, a build path, or an installed app ID",
+                "ios": "Provide an iOS .app or .ipa path or an installed app bundle ID",
+                "macos": "Choose an installed Mac app or enter a .app path, .dmg path, or bundle ID",
+            }[platform])
         if platform == "macos" and not backend_only and not (Path(target).suffix.lower() in (".app", ".dmg") or APP_ID_RE.fullmatch(target)):
             raise HTTPException(400, "Select an installed Mac app or enter a .app path, .dmg path, or bundle ID")
-        max_pages = settings.macos_max_screens if platform == "macos" else settings.max_screens
+        if platform == "ios" and not backend_only and not (Path(target).suffix.lower() in (".app", ".ipa") or APP_ID_RE.fullmatch(target)):
+            raise HTTPException(400, "Enter an iOS .app or .ipa path or an installed app bundle ID")
         llm_intent = journeys = remote_qa_data = False
         if platform == "macos":
             clean_start = False
@@ -213,8 +225,10 @@ def create_run(
             raise HTTPException(400, "repo_url and live_url are required" if platform == "web" else "repo_url and app_path are required")
         if len(sources) > (1 if platform == "web" else 2):
             raise HTTPException(400, "web runs take one codebase" if platform == "web" else "give at most two codebases: the app first, then its backend")
-    options = {"max_pages": max_pages, "llm_intent": llm_intent, "phase2": phase2, "branch": branch.strip(), "clean_start": clean_start}
-    if platform != "web":
+    options = {"llm_intent": llm_intent, "phase2": phase2, "branch": branch.strip(), "clean_start": clean_start}
+    if platform == "web":
+        options["max_pages"] = max_pages
+    else:
         source_roles = ("backend",) if scoped else ("frontend", "backend")
         options["codebase_sources"] = [{"role": role, "source": src} for role, src in zip(source_roles, sources)]
         options.update({"journeys": journeys, "remote_qa_data": remote_qa_data, "load_test": load_test, "load_test_base_url": load_test_base_url.strip()})
@@ -222,6 +236,16 @@ def create_run(
         options["test_mode"] = test_mode
         if assertions:
             options["assertions"] = assertions
+    if device_key or device_host:
+        if platform not in MOBILE_PLATFORMS or backend_only or not device_key:
+            raise HTTPException(400, "Choose a device for an Android or iOS app run")
+        catalog = read_mobile_catalog(settings.artifacts_dir, platform, device_host)
+        selected = next((device for device in catalog["devices"] if device["key"] == device_key and device.get("selectable")), None)
+        if not catalog["available"] or selected is None:
+            raise HTTPException(400, "The selected device is unavailable. Refresh the device list and choose a ready device or an installed virtual device.")
+        if platform == "ios" and selected.get("kind") == "simulator" and Path(target).suffix.lower() == ".ipa":
+            raise HTTPException(400, "Use an iOS Simulator .app build or an installed app bundle ID for this simulator.")
+        options.update(device_key=device_key, device_host=catalog["host"], device_label=selected["name"])
     if upload is not None:
         options["uploaded_apk"] = True
     run_secrets.update(email=email, password=password, github_token=github_token)
@@ -295,7 +319,7 @@ def api_runs(db: Session = Depends(db_session)):
 
 def _waiting_for_worker(run: Run) -> str:
     """For a queued run nobody can claim: the command that starts a worker for its platform; else ''."""
-    if run.status != "queued" or (run.platform or "web") in live_platforms(settings.artifacts_dir):
+    if run.status != "queued" or (run.platform or "web") in live_platforms(settings.artifacts_dir, host=(run.options or {}).get("device_host", "")):
         return ""
     return "make up" if (run.platform or "web") == "web" else "make app-worker-start"
 

@@ -476,6 +476,37 @@ class FakeDevice:
     def relaunch(self): self.screen = "Home"
 
 
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_mobile_explorer_walks_past_the_old_screen_and_action_counts(tmp_path, platform):
+    screen_count = 325
+
+    class ScreenChain(FakeDevice):
+        def snapshot(self, settle=0.0):
+            title = f"Section {self.screen}"
+            controls = []
+            if self.screen < screen_count - 1:
+                name = f"Open section {self.screen + 1}"
+                controls.append(ObservedElement(selector=f"~{name}", role="button", name=name, tag="Button"))
+            return Snapshot(package="p", activity=title, texts=[title], elements=controls)
+
+        def tap(self, el):
+            self.screen += 1
+            return True
+
+        def back(self):
+            self.screen = max(0, self.screen - 1)
+
+    device = ScreenChain(tmp_path)
+    device.platform, device.screen = platform, 0
+    explorer = AppExplorer(device, lambda *a, **k: None)
+    explorer.run(device.snapshot())
+
+    assert len(explorer.screens) == screen_count
+    assert explorer.screens[-1].depth == screen_count - 1
+    assert len(explorer.taps) == screen_count - 1
+    assert device.screen == 0 and not explorer.warnings
+
+
 def test_full_journey_with_format_retry_and_cleanup(tmp_path):
     dev = FakeDevice(tmp_path)
     ex = AppExplorer(dev, lambda *a, **k: None)
@@ -539,7 +570,7 @@ class PipelineDevice(FakeDevice):
     ("backend", "", "true"), ("backend", "", "false"), ("full", "", "true"),
     ("full", "checkout", "true"), ("full", "device", "true"),
 ])
-@pytest.mark.parametrize("platform", ["android", "macos"])
+@pytest.mark.parametrize("platform", ["android", "ios", "macos"])
 def test_app_modes_report_requested_scope(client, tmp_path, monkeypatch, api_server, mode, unavailable, expected_value, platform):
     from qaplatform.api import app as app_module
     from qaplatform.app import pipeline as app_pipeline
@@ -817,7 +848,7 @@ def test_native_pipeline_two_sources_journeys_cleanup_and_load(tmp_path, monkeyp
     init_db(settings.database_url)
     with session(settings.database_url) as db:
         run = Run(project="pipe", platform="android", repo_url=str(app_repo), live_url="com.example.rn", status="claimed",
-                  options={"max_pages": 10, "phase2": True, "modules": ["rotation"], "journeys": True, "load_test": True, "load_test_base_url": api_server,
+                  options={"max_pages": 1, "phase2": True, "modules": ["rotation"], "journeys": True, "load_test": True, "load_test_base_url": api_server,
                            "codebase_sources": [{"role": "frontend", "source": str(app_repo)}, {"role": "backend", "source": str(be_repo)}]})
         db.add(run)
         db.commit()
@@ -832,6 +863,7 @@ def test_native_pipeline_two_sources_journeys_cleanup_and_load(tmp_path, monkeyp
     backend_files = {str(p.relative_to(be_repo)) for p in be_repo.rglob("*") if p.is_file()}
     assert [s["role"] for s in stats["sources"]] == ["frontend", "backend"] and "API routes" in stats["sources"][1]["note"]
     assert stats["backend"]["routes"] >= 6
+    assert stats["screens"] > 1  # Old run data may still contain a screen count.
     # backend files never count as UI components
     assert not backend_files & component_files and component_files  # backend files never count as UI components
     assert {"journey", "validation", "load"} <= techniques

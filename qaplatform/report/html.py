@@ -28,10 +28,10 @@ REPORT_NAVIGATION_MARKER = '<meta name="qa-report-navigation" content="1">'
 SCREEN_RESULTS_MARKER = '<meta name="qa-screen-results" content="1">'
 CHECK_STATES = (
     ("pass", "Passed"), ("fail", "Failed"), ("blocked", "Blocked"),
-    ("flaky", "Flaky"), ("needs_review", "Needs review"),
+    ("flaky", "Flaky"), ("needs_review", "Needs review"), ("skipped", "Skipped"),
 )
 STATUS_LABELS = dict(CHECK_STATES)
-CHECK_PRIORITY = {state: i for i, state in enumerate(("fail", "flaky", "needs_review", "blocked", "pass"))}
+CHECK_PRIORITY = {state: i for i, state in enumerate(("fail", "flaky", "needs_review", "blocked", "pass", "skipped"))}
 
 
 def _e(s) -> str:
@@ -126,6 +126,8 @@ def _native_summary(stats: dict, pages: list, tests: list[TestRecord], uniq: lis
         _stat(by.get("blocked", 0), "blocked"),
         _stat(by.get("needs_review", 0) + sum(1 for f in uniq if f.status != "reported"), "needs review"),
     ]
+    if by.get("skipped"):
+        outcomes.append(_stat(by["skipped"], "skipped"))
     if mode == "backend":
         return '<div class="stats">' + "".join(backend_stats + outcomes + [
             _stat(lt.get("status", "not run"), "load test"),
@@ -594,7 +596,12 @@ def render_report(run_dir: Path, run_id: str, meta: dict, stats: dict, pages: li
         test_counts[t.status] = test_counts.get(t.status, 0) + 1
         by_tech.setdefault(t.technique, {}).setdefault(t.status, 0)
         by_tech[t.technique][t.status] += 1
-    technique_rows = "".join(f"<tr><td>{_e(k)}</td><td>{v.get('pass', 0)}</td><td>{v.get('fail', 0)}</td><td>{v.get('flaky', 0)}</td><td>{v.get('blocked', 0)}</td><td>{v.get('needs_review', 0)}</td></tr>" for k, v in sorted(by_tech.items()))
+    technique_states = ["pass", "fail", "flaky", "blocked", "needs_review"]
+    if test_counts.get("skipped"):
+        technique_states.append("skipped")
+    technique_header = "".join(f"<th>{STATUS_LABELS[state]}</th>" for state in technique_states)
+    technique_rows = "".join(f"<tr><td>{_e(technique)}</td>" + "".join(f"<td>{counts.get(state, 0)}</td>" for state in technique_states) + "</tr>"
+                             for technique, counts in sorted(by_tech.items()))
     if native:
         summary = _native_summary(stats, pages, tests, uniq)
     else:
@@ -618,7 +625,7 @@ def render_report(run_dir: Path, run_id: str, meta: dict, stats: dict, pages: li
     component_section = "" if not show_device_evidence or (screen_html and not comp_rows) else f"""<h2>{component_heading}</h2>
 <div class="table-wrap" tabindex="0" role="region" aria-label="Components"><table><thead><tr><th>Route</th><th>Kind</th><th>Label</th><th>Source</th><th>Reached via</th><th>Action class</th><th>Status</th><th>Code</th><th>{expected_heading}</th><th>Notes</th></tr></thead><tbody>{''.join(comp_rows)}</tbody></table></div>"""
     technique_table = f"""<div class="table-wrap" tabindex="0" role="region" aria-label="Tests by technique">
-<table><thead><tr><th>Technique</th><th>Pass</th><th>Fail</th><th>Flaky</th><th>Blocked</th><th>Needs review</th></tr></thead><tbody>{technique_rows}</tbody></table></div>"""
+<table><thead><tr><th>Technique</th>{technique_header}</tr></thead><tbody>{technique_rows}</tbody></table></div>"""
     tests_heading = "Tests"
     if native:
         if screen_html:

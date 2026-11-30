@@ -26,6 +26,8 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from qaplatform.app.build import BuildInfo
+from qaplatform.app.mobile import MobileDevice, ensure_android_device, ensure_ios_device
+from qaplatform.app.mobile import android_adb as _adb
 from qaplatform.config import Settings
 from qaplatform.explore.crawler import ObservedElement
 
@@ -49,6 +51,13 @@ FATAL_LOG_RE = re.compile(r"(FATAL EXCEPTION|AndroidRuntime.*(Exception|Error)|A
 SYSTEM_PACKAGES = ("com.android.systemui", "com.google.android.permissioncontroller", "com.android.permissioncontroller", "com.google.android.inputmethod", "com.android.packageinstaller")
 APPLE_MENU_LABELS = {"apple", "apple menu", ""}
 MAC_SCROLL_AREAS = {"ScrollView", "List", "Table", "Outline", "CollectionView"}
+LIVE_READOUT = re.compile(
+    r"(?<![\w:])\d{1,3}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:am|pm)\b)?(?![\d:])"
+    r"|\b\d+(?:\.\d+)?(?=\s*%)"
+    r"|\b\d+(?=\s+(?:seconds?|minutes?|hours?)\s+(?:ago|left|remaining)\b)",
+    re.I,
+)
+DURATION_READOUT = re.compile(r"(?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+", re.I)
 ELECTRON_ACCESSIBILITY_ARG = "--force-renderer-accessibility"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 APK_INSTALL_TIMEOUT_S = 180
@@ -91,6 +100,11 @@ function run(argv) {
 """
 
 
+def stable_display_text(text: str) -> str:
+    """Keep the label while ignoring moving clock, progress and relative time values."""
+    return "–" if DURATION_READOUT.fullmatch(text.strip()) else LIVE_READOUT.sub("–", text)
+
+
 @dataclass
 class Snapshot:
     """What is on screen right now."""
@@ -118,7 +132,7 @@ class Snapshot:
     def title(self) -> str:
         """A heading-like text: not a control's own label, more than a logo or initials."""
         labels = {e.name for e in self.elements}
-        candidates = [t for t in self.texts[:12] if 2 < len(t) < 60 and t not in labels]
+        candidates = [t for t in self.texts[:12] if 2 < len(t) < 60 and t not in labels and stable_display_text(t).strip(" –%")]
         for t in candidates:
             if " " in t.strip() or len(t) >= 8:
                 return t
@@ -355,7 +369,7 @@ def ensure_appium(settings: Settings, log_dir: Path) -> None:
         return
     host = urlparse(url).hostname or ""
     if not settings.appium_autostart or host not in LOOPBACK_HOSTS or not shutil.which("appium"):
-        raise RuntimeError(f"Appium server not reachable at {url}. Start it with `appium` (and `appium driver install uiautomator2` / `mac2`), "
+        raise RuntimeError(f"Appium server not reachable at {url}. Start it with `appium` and install the driver for the selected platform (uiautomator2, xcuitest, or mac2), "
                            "or set APPIUM_SERVER_URL")
     log_dir.mkdir(parents=True, exist_ok=True)
     port = str(urlparse(url).port or 4723)
@@ -369,69 +383,17 @@ def ensure_appium(settings: Settings, log_dir: Path) -> None:
     raise RuntimeError(f"Started Appium but it did not answer at {url}; see {log_dir / 'appium.log'}")
 
 
-def _android_sdk_dirs() -> list[Path]:
-    configured = [Path(value).expanduser() for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT") if (value := os.environ.get(key))]
-    return [*configured, Path.home() / "Library/Android/sdk"]
-
-
-def _adb() -> str:
-    found = shutil.which("adb")
-    if found:
-        return found
-    for sdk in _android_sdk_dirs():
-        candidate = sdk / "platform-tools" / "adb"
-        if candidate.is_file():
-            return str(candidate)
-    raise RuntimeError("adb not found: install Android SDK platform-tools")
-
-
-def ensure_android_device(settings: Settings, log_dir: Path, events) -> str:
-    """Return the serial of a booted device, starting an emulator if none is connected."""
-    adb = _adb()
-
-    def ready() -> list[str]:
-        out = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=20).stdout
-        return [ln.split()[0] for ln in out.splitlines()[1:] if ln.strip().endswith("device")]
-
-    serials = ready()
-    if settings.device_name:
-        if settings.device_name not in serials:
-            raise RuntimeError(f"Android device {settings.device_name} (DEVICE_NAME) is not connected and ready")
-        return settings.device_name
-    if serials:
-        return serials[0]
-    sdk_dirs = [*_android_sdk_dirs(), Path(adb).resolve().parent.parent]
-    candidates = (sdk / "emulator" / "emulator" for sdk in sdk_dirs)
-    emulator = next((str(path) for path in candidates if path.is_file()), None) or shutil.which("emulator")
-    if not emulator:
-        raise RuntimeError("No Android device connected and the emulator binary was not found")
-    avds = subprocess.run([emulator, "-list-avds"], capture_output=True, text=True, timeout=30).stdout.split()
-    avd = settings.android_avd or (avds[0] if avds else "")
-    if not avd:
-        raise RuntimeError("No Android device connected and no AVD configured (create one in Android Studio, or set ANDROID_AVD)")
-    events("launch", f"Starting Android emulator {avd}")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with open(log_dir / "emulator.log", "ab") as fh:
-        subprocess.Popen([emulator, "-avd", avd, "-no-snapshot-save"], stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(120):
-        serials = [serial for serial in ready() if serial.startswith("emulator-")]
-        if serials:
-            boot = subprocess.run([adb, "-s", serials[0], "shell", "getprop", "sys.boot_completed"], capture_output=True, text=True, timeout=20).stdout.strip()
-            if boot == "1":
-                return serials[0]
-        time.sleep(2)
-    raise RuntimeError(f"Emulator {avd} did not boot; see {log_dir / 'emulator.log'}")
-
-
 class AppDevice:
     """A live Appium session on the app under test."""
 
-    def __init__(self, settings: Settings, build: BuildInfo, run_dir: Path, events, clean_start: bool = False):
+    def __init__(self, settings: Settings, build: BuildInfo, run_dir: Path, events, clean_start: bool = False, *, device_key: str = ""):
         self.settings = settings
         self.build = build
         self.run_dir = run_dir
         self.events = events
         self.clean_start = clean_start
+        self.device_key = device_key
+        self.mobile_device: MobileDevice | None = None
         self.platform = build.platform
         self.driver = None
         self.serial = ""
@@ -454,7 +416,9 @@ class AppDevice:
         o = AppiumOptions()
         o.set_capability("appium:newCommandTimeout", 300)
         if self.platform == "android":
-            self.serial = ensure_android_device(self.settings, log_dir, self.events)
+            self.mobile_device = ensure_android_device(log_dir, self.events, self.device_key)
+            self.serial = self.mobile_device.udid
+            self.events("launch", f"Using Android {self.mobile_device.kind} {self.mobile_device.name}")
             o.set_capability("platformName", "Android")
             o.set_capability("appium:automationName", "UiAutomator2")
             o.set_capability("appium:udid", self.serial)
@@ -482,11 +446,23 @@ class AppDevice:
                 o.set_capability("appium:appWaitActivity", "*")
             o.set_capability("appium:appWaitDuration", self.settings.app_launch_timeout_s * 1000)
         elif self.platform == "ios":
+            target = self.mobile_device = ensure_ios_device(self.events, self.device_key, b.extra.get("ios_target", ""))
+            self.events("launch", f"Using iOS {target.kind} {target.name}")
             o.set_capability("platformName", "iOS")
             o.set_capability("appium:automationName", "XCUITest")
-            if self.settings.device_name:
-                o.set_capability("appium:deviceName", self.settings.device_name)
+            o.set_capability("appium:udid", target.udid)
+            o.set_capability("appium:deviceName", target.name)
+            if target.version:
+                o.set_capability("appium:platformVersion", target.version)
             o.set_capability("appium:noReset", not self.clean_start)
+            if target.kind == "device":
+                if self.settings.ios_wda_xcode_config:
+                    o.set_capability("appium:xcodeConfigFile", str(Path(self.settings.ios_wda_xcode_config).expanduser()))
+                if self.settings.ios_wda_bundle_id:
+                    o.set_capability("appium:updatedWDABundleId", self.settings.ios_wda_bundle_id)
+            elif self.settings.ios_simulator_wda_path:
+                o.set_capability("appium:usePreinstalledWDA", True)
+                o.set_capability("appium:prebuiltWDAPath", str(Path(self.settings.ios_simulator_wda_path).expanduser().resolve()))
             if b.path:
                 o.set_capability("appium:app", b.path)
             elif b.app_id:
@@ -514,8 +490,15 @@ class AppDevice:
         try:
             self.driver = webdriver.Remote(self.settings.appium_server_url, options=o)
         except Exception as exc:
+            detail = str(exc).casefold()
+            if self.platform == "ios":
+                if "could not find a driver" in detail:
+                    raise RuntimeError("Install the Appium XCUITest driver on the Mac worker and restart the Appium server.") from exc
+                if "unable to launch webdriveragent" in detail:
+                    setup = ("Check iOS platform support and the selected runtime in Xcode > Settings > Components."
+                             if target.kind == "simulator" else "Check device pairing, Developer Mode, and WebDriverAgent signing on the Mac worker.")
+                    raise RuntimeError(f"XCUITest could not start WebDriverAgent on {target.name}. {setup} Read the Appium server log for details.") from exc
             if self.platform == "macos":
-                detail = str(exc).casefold()
                 if "could not find a driver" in detail:
                     reason = ("The Appium server has no Mac2 driver. Install a compatible Mac2 driver and restart Appium. "
                               "For Appium 3, use `appium driver install mac2@4.6.1`.")
@@ -812,7 +795,7 @@ class AppDevice:
                 if self.platform == "android":
                     self.driver.execute_script("mobile: clickGesture", {"x": x + w // 2, "y": y + h // 2})
                 else:
-                    self.driver.execute_script("macos: click", {"x": x + w // 2, "y": y + h // 2})
+                    self.driver.execute_script("mobile: tap", {"x": x + w // 2, "y": y + h // 2})
                 return True
             except Exception:
                 return False

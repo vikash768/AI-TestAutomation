@@ -463,7 +463,7 @@ def test_macos_active_modules_do_not_try_mobile_or_restart_checks():
     events = Mock()
     checks = ActiveChecks(dev, explorer, events, "home")
     checks.run({"launch", "relaunch", "offline", "perf", "rotation", "resume"})
-    assert [(test.technique, test.status) for test in checks.tests] == [("launch", "blocked"), ("relaunch", "blocked")]
+    assert [(test.technique, test.status) for test in checks.tests] == [("launch", "skipped"), ("relaunch", "skipped")]
     assert all("preserve the existing app session" in test.observed for test in checks.tests)
     dev.snapshot.assert_not_called()
     dev.relaunch.assert_not_called()

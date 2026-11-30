@@ -42,7 +42,7 @@ run:
 
 ## Native app runs (Android / iOS / macOS) need this machine's Appium server, emulator and build
 ## files, so they run in a worker on the host, next to the dockerised web worker:
-##   make up && make app-worker          then pick "Android app" or "macOS desktop app" in the form
+##   make up && make app-worker          then pick the native platform in the form
 app-worker:
 	@test -x .venv/bin/python || (echo "Create the venv first: python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt" && exit 1)
 	set -a; . ./.env; set +a; DATABASE_URL=postgresql+psycopg://$${POSTGRES_USER:-qa}:$${POSTGRES_PASSWORD:-qa}@localhost:$${POSTGRES_PORT:-5434}/$${POSTGRES_DB:-qa} \
@@ -74,11 +74,11 @@ appium:
 	appium --address 127.0.0.1 --port 4723
 
 ## One native run from the terminal, on the host:
-##   make run-android APP=/path/app-release.apk PROJECT=my-android-app
+##   make run-android APP=/path/app-release.apk PROJECT=my-android-app DEVICE=avd:Small_Phone
 ##   make run-desktop APP=/Applications/draw.io.app PROJECT=desktop-qa
 run-android:
 	set -a; . ./.env; set +a; DATABASE_URL=postgresql+psycopg://$${POSTGRES_USER:-qa}:$${POSTGRES_PASSWORD:-qa}@localhost:$${POSTGRES_PORT:-5434}/$${POSTGRES_DB:-qa} \
-		.venv/bin/python -m qaplatform.cli run --platform android --repo "$(REPO)" --app "$(APP)" --project "$(PROJECT)" --email "$${ANDROID_USER_EMAIL:-}" --password "$${ANDROID_USER_PASSWORD:-}"
+		.venv/bin/python -m qaplatform.cli run --platform android --repo "$(REPO)" --app "$(APP)" --project "$(PROJECT)" --device "$(DEVICE)" --email "$${ANDROID_USER_EMAIL:-}" --password "$${ANDROID_USER_PASSWORD:-}"
 
 run-desktop:
 	set -a; . ./.env; set +a; DATABASE_URL=postgresql+psycopg://$${POSTGRES_USER:-qa}:$${POSTGRES_PASSWORD:-qa}@localhost:$${POSTGRES_PORT:-5434}/$${POSTGRES_DB:-qa} \

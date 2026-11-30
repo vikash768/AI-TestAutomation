@@ -82,6 +82,7 @@ main.report-width { padding-block: 24px 60px; }
 .result-blocked { background: #afc2dc; }
 .result-flaky { background: #f9bf66; }
 .result-needs_review { background: #cbb3fb; }
+.result-skipped { background: #bfc6d2; }
 
 .jump-nav {
   display: flex;

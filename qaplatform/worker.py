@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import logging
 import signal
+import socket
 import time
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
-from qaplatform.config import Settings
+from qaplatform.app.mobile_catalog import start_mobile_catalog
+from qaplatform.config import MOBILE_PLATFORMS, SCOPED_APP_PLATFORMS, Settings
 from qaplatform.db.models import Run, RunEvent
 from qaplatform.db.session import init_db, session
 from qaplatform.heartbeat import live_runs, start_heartbeat
 from qaplatform.pipeline import run_pipeline
 
-APP_PLATFORMS = ("android", "ios", "macos")
+APP_PLATFORMS = SCOPED_APP_PLATFORMS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("worker")
@@ -27,7 +29,10 @@ logger = logging.getLogger("worker")
 
 def claim_next(database_url: str, platforms: tuple[str, ...] = ("web", *APP_PLATFORMS)) -> tuple[str, str] | None:
     with session(database_url) as db:
-        row = db.execute(select(Run.id, Run.platform).where(Run.status == "queued", Run.platform.in_(platforms)).order_by(Run.created_at).limit(1)).first()
+        device_host = Run.options["device_host"].as_string()
+        row = db.execute(select(Run.id, Run.platform).where(
+            Run.status == "queued", Run.platform.in_(platforms), or_(device_host.is_(None), device_host == socket.gethostname()),
+        ).order_by(Run.created_at).limit(1)).first()
         if row is None:
             return None
         candidate, platform = row
@@ -75,6 +80,9 @@ def main() -> None:
         from qaplatform.app.installed import start_macos_app_inventory
 
         start_macos_app_inventory(settings.artifacts_dir)
+    for platform in MOBILE_PLATFORMS:
+        if platform in settings.worker_platforms:
+            start_mobile_catalog(settings.artifacts_dir, platform)
     next_sweep = 0.0
     while True:
         claimed = None

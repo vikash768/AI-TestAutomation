@@ -123,7 +123,7 @@ def assign_routes(screens: list[Screen], inv: CodeInventory, texts_by_screen: di
         parent = by_path.get(tuple(e.name for e in s.path[:-1])) if s.path and not reached_by else None
         if best is not None and best_score >= 1.5:
             s.route = best
-        elif parent is not None and parent.route and not parent.route.startswith("screen:"):
+        elif parent is not None and parent.kind != "menu" and parent.route and not parent.route.startswith("screen:"):
             s.route = parent.route  # opened in place (a panel, sheet or filter) by a control that does not navigate
         else:
             title = re.sub(r"[^A-Za-z0-9 ]+", "", s.snap.title).strip()[:40] or "screen"
@@ -167,8 +167,11 @@ def _leg_result(tests: list[TestRecord], required: list[TestRecord]) -> dict:
     failed = sum(t.status in ("fail", "flaky") for t in tests)
     passed = sum(t.status == "pass" for t in tests)
     blocked = sum(t.status == "blocked" for t in tests)
+    skipped = sum(t.status == "skipped" for t in tests)
     status = "fail" if failed else "blocked" if not passed or any(t.status == "blocked" for t in required) else "pass"
     detail = f"{passed} passed, {failed} failed, {blocked} blocked"
+    if skipped:
+        detail += f", {skipped} skipped"
     if (unavailable := next((t for t in required if t.status == "blocked"), None)) is not None:
         detail += f". {unavailable.observed}"
     return {"status": status, "detail": detail}
@@ -228,7 +231,7 @@ def run_app_pipeline(run_id: str, settings: Settings) -> None:
     assertions = options.get("assertions", {}) if test_mode else {}
     api_result = ui_result = None
     frontend_pending = False
-    platform_label = "macOS" if platform == "macos" else "Android"
+    platform_label = {"android": "Android", "ios": "iOS", "macos": "macOS"}.get(platform, platform)
     frontend_stage = f"Prepare the {platform_label} build"
     pages, components, tests, findings = [], [], [], []
     try:
@@ -373,15 +376,14 @@ def run_app_pipeline(run_id: str, settings: Settings) -> None:
         frontend_stage = f"Start the {platform_label} Appium session"
         clean_start = platform != "macos" and bool(options.get("clean_start"))
         ctx.event("explore", f"Starting Appium session on {platform}" + (" (clean start: app data cleared)" if clean_start else ""), 18)
-        dev = AppDevice(settings, build, run_dir, ctx.event, clean_start=clean_start)
+        device_options = {"device_key": options["device_key"]} if options.get("device_key") else {}
+        dev = AppDevice(settings, build, run_dir, ctx.event, clean_start=clean_start, **device_options)
         dev.start()
         frontend_stage = f"Explore the {platform_label} app"
         ctx.event("explore", f"App launched in {dev.launch_seconds}s", 22)
         lc = label_classes(inv, intents)
         desktop = platform == "macos"
-        default_screens = settings.macos_max_screens if desktop else settings.max_screens
-        max_screens = default_screens if test_mode else max(1, int(options.get("max_pages") or default_screens))
-        explorer = AppExplorer(dev, ctx.event, max_screens=max_screens, max_depth=max_screens if desktop else 3,
+        explorer = AppExplorer(dev, ctx.event,
                                budget_seconds=settings.macos_exploration_seconds if desktop else None, label_class=lc,
                                code_menu_items={normalize(e.label) for e in inv.elements if e.kind == "menuitem" and e.label})
         explorer.skip_labels = sorted({e.label for e in inv.elements if e.label and SKIP_SETUP_RE.search(e.label)}) or ["Skip for now", "Skip", "Not now"]
@@ -549,6 +551,8 @@ def run_app_pipeline(run_id: str, settings: Settings) -> None:
             stats["legs"] = legs
         if desktop_coverage is not None:
             stats["desktop_coverage"] = desktop_coverage
+        if device := getattr(dev, "mobile_device", None):
+            stats["device"] = {"name": device.name, "kind": device.kind, "form_factor": device.form_factor, "version": device.version}
         summary = f"{len(explorer.screens)} screens, {tapped} controls tapped"
         if backend_required:
             summary += f"; Frontend checks {legs['frontend']['status']}; Backend checks {legs['backend']['status']}"

@@ -13,7 +13,7 @@ import argparse
 import os
 import sys
 
-from qaplatform.config import Settings
+from qaplatform.config import MOBILE_PLATFORMS, Settings
 from qaplatform.db.models import Run
 from qaplatform.db.session import init_db, session
 from qaplatform.heartbeat import start_heartbeat
@@ -29,11 +29,12 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--platform", default="web", choices=["web", "android", "ios", "macos"])
     r.add_argument("--live", default=os.environ.get("TARGET_LIVE_URL", os.environ.get("BASE_URL", "")))
     r.add_argument("--app", default="", help="native runs: build file (.apk/.ipa/.app/.dmg) or installed app id")
+    r.add_argument("--device", default="", help="Android or iOS target from the device catalog (for example, avd:Small_Phone)")
     r.add_argument("--clean-start", action="store_true", help="native runs: clear the app's data on the device first")
     r.add_argument("--project", default="", help="project name for this run, required for Android")
     r.add_argument("--email", default=os.environ.get("VALID_USER_EMAIL", ""))
     r.add_argument("--password", default=os.environ.get("VALID_USER_PASSWORD", ""))
-    r.add_argument("--max-pages", type=int, default=None)
+    r.add_argument("--max-pages", type=int, default=None, help="web runs: maximum pages to explore")
     r.add_argument("--no-llm", action="store_true")
     r.add_argument("--no-phase2", action="store_true", help="smoke stage only (no reveal / forms / state / lifecycle / faults)")
     r.add_argument("--modules", default="", help="comma list of phase 2 modules to run (default: all)")
@@ -58,12 +59,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.platform == "android" and not project:
         print("--project is required for Android runs", file=sys.stderr)
         return 2
-    default_max_pages = {"web": settings.max_pages, "macos": settings.macos_max_screens}.get(args.platform, settings.max_screens)
+    if args.device and args.platform not in MOBILE_PLATFORMS:
+        print("--device is for Android and iOS runs", file=sys.stderr)
+        return 2
+    options = {"llm_intent": not args.no_llm, "phase2": not args.no_phase2,
+               "modules": [m.strip() for m in args.modules.split(",") if m.strip()] or None,
+               "branch": args.branch, "clean_start": args.clean_start}
+    if args.platform == "web":
+        options["max_pages"] = args.max_pages or settings.max_pages
+    if args.device:
+        options["device_key"] = args.device.strip()
     init_db(settings.database_url)
     with session(settings.database_url) as db:
         run = Run(project=project or "default", platform=args.platform, repo_url=args.repo, live_url=target, status="claimed", stage="claimed",
-                  options={"max_pages": args.max_pages or default_max_pages, "llm_intent": not args.no_llm, "phase2": not args.no_phase2,
-                           "modules": [m.strip() for m in args.modules.split(",") if m.strip()] or None, "branch": args.branch, "clean_start": args.clean_start},
+                  options=options,
                   secrets=encrypt_secrets(settings.secret_key, {"email": args.email, "password": args.password, "github_token": args.github_token}))
         db.add(run)
         db.commit()

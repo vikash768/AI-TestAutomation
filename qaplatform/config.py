@@ -10,7 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SCOPED_APP_PLATFORMS = ("android", "macos")
+MOBILE_PLATFORMS = ("android", "ios")
+SCOPED_APP_PLATFORMS = (*MOBILE_PLATFORMS, "macos")
 APP_TEST_MODES = ("frontend", "backend", "full")
 
 # name, width, height. The five widths the responsive checks run at.
@@ -60,11 +61,10 @@ class Settings:
     worker_platforms: tuple[str, ...] = ("web", "android", "ios", "macos")
     appium_server_url: str = "http://127.0.0.1:4723"
     appium_autostart: bool = True
-    android_avd: str = ""
-    device_name: str = ""
-    max_screens: int = 25
-    macos_max_screens: int = 120
-    macos_exploration_seconds: int = 900
+    ios_simulator_wda_path: str = ""
+    ios_wda_xcode_config: str = ""
+    ios_wda_bundle_id: str = ""
+    macos_exploration_seconds: int | None = None
     app_launch_timeout_s: int = 60
 
     @classmethod
@@ -88,10 +88,9 @@ class Settings:
             worker_platforms=tuple(p.strip() for p in (os.environ.get("QA_WORKER_PLATFORMS") or "web,android,ios,macos").split(",") if p.strip()),
             appium_server_url=(os.environ.get("APPIUM_SERVER_URL") or "http://127.0.0.1:4723").rstrip("/"),
             appium_autostart=_bool("APPIUM_AUTOSTART", True),
-            android_avd=os.environ.get("ANDROID_AVD") or "",
-            device_name=os.environ.get("DEVICE_NAME") or "",
-            max_screens=_int("MAX_SCREENS", 25),
-            macos_max_screens=max(1, _int("MACOS_MAX_SCREENS", 120)),
-            macos_exploration_seconds=max(1, _int("MACOS_EXPLORATION_SECONDS", 900)),
+            ios_simulator_wda_path=os.environ.get("IOS_SIMULATOR_WDA_PATH", "").strip(),
+            ios_wda_xcode_config=os.environ.get("IOS_WDA_XCODE_CONFIG", "").strip(),
+            ios_wda_bundle_id=os.environ.get("IOS_WDA_BUNDLE_ID", "").strip(),
+            macos_exploration_seconds=max(0, _int("MACOS_EXPLORATION_SECONDS", 0)) or None,
             app_launch_timeout_s=_int("APP_LAUNCH_TIMEOUT_S", 60),
         )

@@ -17,9 +17,10 @@ import logging
 import re
 import time
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
-from qaplatform.app.device import APPLE_MENU_LABELS, AppDevice, Snapshot
+from qaplatform.app.device import APPLE_MENU_LABELS, AppDevice, Snapshot, stable_display_text
 from qaplatform.explore.crawler import ObservedElement
 from qaplatform.explore.safety import classify_action
 from qaplatform.reconcile.matcher import normalize
@@ -33,6 +34,12 @@ APP_EXTERNAL = re.compile(r"\b(hide|show all|support|about|website|open in brows
 MAC_MENU_MUTATING = re.compile(r"\b(duplicate|revert|export|print)\b|^(new|open (recent|file|document)|speak|start dictation)\b", re.I)
 MAC_MENU_EXTERNAL = re.compile(r"^(services|settings|preferences)(?:\s|[.…]|$)", re.I)
 MAC_APP_SETTINGS = re.compile(r"^(settings|preferences)\s*(?:…|\.\.\.)?$", re.I)
+MAC_RUNTIME_MENU = re.compile(r"^(?:(?:force )?reload(?: (?:app|window))?|(?:(?:toggle|show|open) )?(?:developer tools|web inspector|debugger))\s*[.…]*$", re.I)
+MAC_SYSTEM_MENU_IDS = {
+    "__NSTextViewContextSubmenuIdentifierWritingTools",
+    "_NSMenuItemAutoFillIdentifier",
+    "_handleInsertFromPasswordsCommand:",
+}
 LOGIN_BUTTON_RE = re.compile(r"\b(log ?in|sign ?in|continue|submit|next|proceed)\b", re.I)
 EMAIL_HINT_RE = re.compile(r"(e-?mail|user ?name|login|phone|mobile|account)", re.I)
 PASSWORD_HINT_RE = re.compile(r"(password|passcode|\bpin\b)", re.I)
@@ -49,6 +56,8 @@ DESKTOP_TOGGLES = {"checkbox", "switch"}
 DESKTOP_PERMISSION = re.compile(r"\b(grant|authorize|authorise|open system settings|open system preferences)\b", re.I)
 DESKTOP_BACK = re.compile(r"^(back|go back|navigate up|cancel|dismiss)$", re.I)
 DESKTOP_CONFIRM = re.compile(r"^(ok|okay|yes|confirm|apply|open|save|allow|finish|done)(?:\s|[.…]|$)", re.I)
+DESKTOP_WINDOW_PATH = re.compile(r"^/Application\[\d+\]/Window\[\d+\]/")
+DIRECT_MENU_ITEM = re.compile(r"/Menu\[\d+\]/MenuItem\[\d+\]$")
 
 
 @dataclass
@@ -88,14 +97,22 @@ def similar(a: set[str], b: set[str]) -> float:
     return len(a & b) / max(1, len(a | b))
 
 
+def _walk_branches(first: Iterator) -> None:
+    """Resume each parent after its child, without using Python's call stack for depth."""
+    branches = [first]
+    while branches:
+        child = next(branches[-1], None)
+        if child is None:
+            branches.pop()
+        else:
+            branches.append(child)
+
+
 class AppExplorer:
-    def __init__(self, dev: AppDevice, events, max_screens: int = 25, max_depth: int = 3, label_class: dict[str, str] | None = None,
+    def __init__(self, dev: AppDevice, events, *, label_class: dict[str, str] | None = None,
                  code_menu_items: set[str] | None = None, budget_seconds: float | None = None):
         self.dev = dev
         self.events = events
-        self.max_screens = max_screens
-        self.max_depth = max_depth
-        self.max_taps = max_screens * 12
         self.budget_seconds = budget_seconds
         self._desktop: _DesktopTraversal | None = None
         self.label_class = label_class or {}
@@ -258,10 +275,12 @@ class AppExplorer:
         return self._desktop.coverage() if self._desktop else {}
 
     @staticmethod
-    def _state(snap: Snapshot) -> tuple:
+    def _state(snap: Snapshot, *, ignore_live_readouts: bool = False) -> tuple:
         visible = [e for e in snap.elements if e.visible]
+        texts = [stable_display_text(text) for text in snap.texts] if ignore_live_readouts else snap.texts
         # counts and positions too: expanding a section often reveals controls without names
-        return {f"{e.role}:{normalize(e.name)}:{e.checked}" for e in visible}, sorted(snap.texts), len(visible), sorted(tuple(e.bbox) for e in visible)
+        controls = {(e.role, normalize(e.name), e.enabled, e.checked, e.expanded) for e in visible}
+        return controls, sorted(texts), len(visible), sorted(tuple(e.bbox) for e in visible)
 
     def observe_after(self, before: Screen, tap: Tap, just_before: Snapshot | None = None) -> Snapshot | None:
         """changed = another screen; updated = same screen responded (validation, toggle, toast); same = nothing at all."""
@@ -290,9 +309,10 @@ class AppExplorer:
             tap.result = "error"
         elif snap is not None:
             ref = just_before or before.snap
+            desktop = self.dev.platform == "macos"
             if similar(self._names_of(ref), self._names_of(snap)) < 0.7:
                 tap.result = "changed"
-            elif self._state(ref) != self._state(snap):
+            elif self._state(ref, ignore_live_readouts=desktop) != self._state(snap, ignore_live_readouts=desktop):
                 tap.result = "updated"
             elif toast := self.dev.toast():
                 tap.result, tap.detail = "updated", f"toast: {toast[:120]}"
@@ -355,14 +375,14 @@ class AppExplorer:
         return self._at(screen)[0]
 
     def crawl(self, screen: Screen) -> None:
+        _walk_branches(self._crawl_screen(screen))
+
+    def _crawl_screen(self, screen: Screen) -> Iterator:
         if screen.kind == "menu":
             return
         keypad = sum(1 for e in screen.snap.elements if re.fullmatch(r"\d", e.name or "")) >= 10
         # controls that dismiss the screen go last, so its other controls are reached first
         for el in sorted(screen.snap.elements, key=lambda e: bool(CLOSE_RE.search(e.name or ""))):
-            if len(self.taps) >= self.max_taps:
-                self.warnings.append(f"stopped after {self.max_taps} taps")
-                return
             if el.role not in CLICK_ROLES or not el.visible or not el.enabled or el.tag in ("MenuBarItem", "MenuItem"):
                 continue
             if keypad and KEYPAD_KEY_RE.match(el.name or ""):
@@ -414,8 +434,8 @@ class AppExplorer:
             if tap.result == "changed" and after is not None:
                 nxt, new = self.register(after, screen.path + [el], screen.depth + 1, kind="dialog" if any(e.in_dialog for e in after.elements) else "screen")
                 tap.to_sig = nxt.sig
-                if new and nxt.depth <= self.max_depth and len(self.screens) < self.max_screens:
-                    self.crawl(nxt)
+                if new:
+                    yield self._crawl_screen(nxt)
             if tap.result not in ("same", "updated") and not self.return_to(screen):
                 self.warnings.append(f"could not return to {screen.snap.title!r}; {sum(1 for e in screen.snap.elements if e.role in CLICK_ROLES)} controls there may be untested")
                 return
@@ -478,7 +498,6 @@ class _DesktopTraversal:
         self.walked: set[str] = set()
         self.edges: dict[str, list[_DesktopEdge]] = {}
         self.menus: dict[str, tuple[Screen, list[ObservedElement]]] = {}
-        self.actions = 0
         self.limits: list[str] = []
         self.content_visible = False
         self.safety_stop = ""
@@ -493,8 +512,6 @@ class _DesktopTraversal:
             return self.safety_stop
         if self.deadline is not None and time.monotonic() >= self.deadline:
             return self._limit(f"Desktop exploration reached its {self.explorer.budget_seconds:g}-second time budget")
-        if self.actions >= self.explorer.max_taps:
-            return self._limit(f"Desktop exploration reached its {self.explorer.max_taps}-action budget")
         return ""
 
     @staticmethod
@@ -504,7 +521,8 @@ class _DesktopTraversal:
         controls = sorted((e.tag, e.role, e.path_hint if e.selector.startswith("bounds:") else e.selector,
                            normalize(e.name), e.enabled, str(e.checked), str(e.expanded))
                           for e in snap.elements if e.visible and e.tag not in ("MenuBarItem", "MenuItem"))
-        value = repr((snap.activity, controls, [normalize(t) for t in snap.texts[:40]]))
+        headings = [normalize(stable_display_text(t)) for t in snap.texts[:40]]
+        value = repr((stable_display_text(snap.activity), controls, headings))
         return hashlib.sha1(value.encode()).hexdigest()[:12]
 
     @staticmethod
@@ -512,17 +530,13 @@ class _DesktopTraversal:
         return bool(snap.texts) or any(e.visible and e.name and e.tag not in ("MenuBarItem", "MenuItem") and
                                       not re.fullmatch(r"(close|minimi[sz]e|zoom|full screen)", e.name, re.I) for e in snap.elements)
 
-    def _register(self, snap: Snapshot, path: list[ObservedElement], depth: int, kind: str = "screen") -> tuple[Screen | None, str]:
+    def _register(self, snap: Snapshot, path: list[ObservedElement], depth: int, kind: str = "screen") -> Screen:
         sig = self._window_key(snap)
         if kind == "menu":
             # Menu contents can be identical in two namespaces. Retain the full branch path.
             sig = hashlib.sha1(repr((snap.activity, [(e.selector, e.name) for e in snap.elements])).encode()).hexdigest()[:12]
         if sig in self.states:
-            return self.states[sig], ""
-        if depth > self.explorer.max_depth:
-            return None, self._limit(f"Desktop exploration reached its depth budget of {self.explorer.max_depth}")
-        if len(self.states) >= self.explorer.max_screens:
-            return None, self._limit(f"Desktop exploration reached its {self.explorer.max_screens}-state budget")
+            return self.states[sig]
         screen = Screen(sig=sig, snap=snap, path=list(path), depth=depth, kind=kind)
         screen.screenshot = self.dev.screenshot(f"{kind}_{snap.title}")
         if kind == "menu":
@@ -532,7 +546,7 @@ class _DesktopTraversal:
         self.states[sig] = screen
         self.explorer.screens.append(screen)
         self.explorer.events("explore", f"Desktop state {len(self.states)}: {snap.title!r}")
-        return screen, ""
+        return screen
 
     def _snapshot(self, wait: float = 0.25) -> Snapshot | None:
         try:
@@ -543,17 +557,20 @@ class _DesktopTraversal:
 
     @staticmethod
     def _match(elements: list[ObservedElement], reference: ObservedElement) -> ObservedElement | None:
-        candidates = [e for e in elements if e.visible and e.enabled and e.tag == reference.tag and
-                      e.selector == reference.selector and normalize(e.name) == normalize(reference.name)]
+        same_label = [e for e in elements if e.visible and e.enabled and e.tag == reference.tag and
+                      e.role == reference.role and normalize(e.name) == normalize(reference.name)]
+        candidates = [e for e in same_label if e.selector == reference.selector]
         if len(candidates) == 1:
             return candidates[0]
+        if not candidates and reference.name and reference.selector.startswith("bounds:") and reference.path_hint.startswith("/"):
+            # An accessibility element without an identifier can move when the window is resized.
+            candidates = same_label
         same_path = [e for e in candidates if reference.path_hint and e.path_hint == reference.path_hint]
         return same_path[0] if len(same_path) == 1 else None
 
     def _invoke(self, control: ObservedElement, *, scroll_y: int = 0, hover: bool = False) -> bool:
         if self._action_limit() or self.dev.app_state() != 4:
             return False
-        self.actions += 1
         if scroll_y:
             return self.dev.scroll_area(control, scroll_y)
         if hover:
@@ -567,6 +584,10 @@ class _DesktopTraversal:
             return "skipped", "control has no accessible name"
         if control.tag == "MenuBarItem":
             return ("system", "macOS Apple menu") if control.name.casefold() in APPLE_MENU_LABELS else ("safe", "")
+        if control.tag == "MenuItem" and control.id in MAC_SYSTEM_MENU_IDS:
+            return "system", "macOS system integration outside the tested app"
+        if control.tag == "MenuItem" and "/MenuBar[" in control.path_hint and MAC_RUNTIME_MENU.fullmatch(control.name):
+            return "system", "reloads the app or opens a developer tools window"
         action = self.explorer.classify(control)
         if action != "safe":
             return action, "held by desktop action rules"
@@ -643,7 +664,6 @@ class _DesktopTraversal:
                     continue
             if not escaped and self.dev.app_state() == 4:
                 escaped = True
-                self.actions += 1
                 self.dev.back()
                 snap = self._snapshot(0.4)
                 # Closing a transient overlay can recover a window without changing its already-visible controls.
@@ -652,32 +672,48 @@ class _DesktopTraversal:
         return None
 
     @staticmethod
-    def _menu_items(snap: Snapshot, owner: ObservedElement) -> list[ObservedElement]:
+    def _menu_items(snap: Snapshot, owner: ObservedElement, before: Snapshot | None = None) -> list[ObservedElement]:
         items = [e for e in snap.elements if e.tag == "MenuItem" and e.visible]
         if not owner.path_hint.startswith("/"):
             return items
         prefix = owner.path_hint + "/"
-        return [e for e in items if e.path_hint.startswith(prefix) and not any(
+        nested = [e for e in items if e.path_hint.startswith(prefix) and not any(
             parent.startswith("MenuItem[") for parent in e.path_hint.removeprefix(prefix).split("/")[:-1]
         )]
+        if before is None or owner.tag not in DESKTOP_POPUPS or any(e.name for e in nested):
+            return nested
+        if not (window := DESKTOP_WINDOW_PATH.match(owner.path_hint)):
+            return nested
+        # A desktop web view can expose popup choices in a sibling menu under its window.
+        # Scope the fallback to a single menu that appeared after this particular click.
+        previous = {(e.path_hint, e.name) for e in before.elements if e.visible and e.tag == "MenuItem"}
+        revealed = [e for e in items if e.name and e.path_hint.startswith(window.group()) and
+                    (e.path_hint, e.name) not in previous and DIRECT_MENU_ITEM.search(e.path_hint)]
+        parents = {e.path_hint.rpartition("/")[0] for e in revealed}
+        return revealed if len(parents) == 1 else nested
 
     def _show_menu(self, window: Screen, chain: list[ObservedElement]) -> tuple[Snapshot, list[ObservedElement]] | None:
-        snap = self._recover_window(window)
+        # The app's native menu bar belongs to the process, even if the current window has changed.
+        snap = self._snapshot() if chain[0].tag == "MenuBarItem" else self._recover_window(window)
         if snap is None:
             return None
         items = snap.elements
-        for reference in chain:
+        for level, reference in enumerate(chain):
             control = self._match(items, reference)
             if control is None or self._decision(control)[0] != "safe":
                 return None
-            children = self._menu_items(snap, control)
+            children = self._menu_items(snap, control, window.snap if level == 0 else None)
             if not children:
+                before_open = snap
                 if not self._invoke(control, hover=control.tag == "MenuItem"):
                     return None
-                snap = self._snapshot(0.4)
-                if snap is None:
-                    return None
-                children = self._menu_items(snap, control)
+                for wait in (0.4, 0.55):
+                    snap = self._snapshot(wait)
+                    if snap is None:
+                        return None
+                    children = self._menu_items(snap, control, before_open)
+                    if children or self._action_limit():
+                        break
             if not children:
                 return None
             items = children
@@ -719,9 +755,8 @@ class _DesktopTraversal:
                 tap.result, tap.detail = "same", "The control stayed " + ("on" if live.checked else "off") + " after it was clicked"
                 tap.screenshot = self.dev.screenshot(f"unchanged_{tap.element.name}")
                 return
-        # Restoration is part of the interaction, even when the next action budget was reached.
+        # Finish restoring the setting even if the exploration deadline passed.
         if self.dev.app_state() == 4 and self.dev.tap(live):
-            self.actions += 1
             snap = self._snapshot(0.4)
             restored = self._match(snap.elements, tap.element) if snap is not None else None
             if restored is not None and restored.checked == tap.element.checked:
@@ -732,24 +767,23 @@ class _DesktopTraversal:
 
     def _dismiss_popup(self) -> None:
         if self.dev.app_state() == 4:
-            self.actions += 1
             try:
                 self.dev.back()
             except Exception:
                 self.explorer.warnings.append("The app's open menu could not be dismissed")
 
-    def _observe_tap(self, before: Screen, tap: Tap, initial: Snapshot, path: list[ObservedElement]) -> Screen | None:
+    def _observe_tap(self, before: Screen, tap: Tap, initial: Snapshot, path: list[ObservedElement]) -> Iterator:
         after = self.explorer.observe_after(before, tap, initial)
         if tap.result in ("crash", "anr", "foreign", "error"):
-            return None
+            return
         if after is None:
             if tap.element.role in DESKTOP_TOGGLES:
                 self._unverified_toggle(tap, f"Could not read '{tap.element.name}' after interacting with it")
             else:
                 self._unreachable(tap, "the app did not return a readable accessibility state after tapping")
-            return None
+            return
         if self.dev.app_state() != 4:
-            return None
+            return
         if self.explorer._dirty(after) and not self.explorer._dirty(initial):
             self.dev.undo()
             latest = self._snapshot(0.5)
@@ -760,24 +794,24 @@ class _DesktopTraversal:
                 self._stop_for_restoration(f"'{tap.element.name}' edited the open document and undo did not clear it")
             if len(tap.element.bbox) == 4:
                 self.explorer.mutator_shapes.add((tap.element.tag, tap.element.bbox[2], tap.element.bbox[3]))
-            return None
+            return
         if tap.element.role in DESKTOP_TOGGLES:
             self._restore_toggle(tap, after)
-            return None
+            return
 
         control = path[-1]
         if before.kind != "menu" and control.tag in DESKTOP_POPUPS:
             owner = self._match(after.elements, control) or control
-            if items := self._menu_items(after, owner):
+            if items := self._menu_items(after, owner, initial):
                 browse_only = control.role == "combobox"
-                self._walk_menu(before, before, [control], tap, opened=(after, items), browse_only=browse_only)
+                yield self._walk_menu(before, before, [control], tap, opened=(after, items), browse_only=browse_only)
                 if browse_only:
                     self._dismiss_popup()
-                return None
+                return
             if not self._has_window_content(after) or self._window_key(initial) == self._window_key(after):
                 self._unreachable(tap, "the dropdown or menu did not expose readable choices")
                 self._dismiss_popup()
-                return None
+                return
 
         if self._window_key(initial) == self._window_key(after) and tap.result == "same":
             # Give asynchronous navigation a brief chance to settle, without pressing the control twice.
@@ -785,25 +819,23 @@ class _DesktopTraversal:
             if latest is not None:
                 after = latest
         if self._window_key(initial) == self._window_key(after):
-            return None
+            return
         kind = "dialog" if any(e.visible and e.in_dialog for e in after.elements) else "screen"
-        destination, reason = self._register(after, path, before.depth + 1, kind)
-        tap.result = "changed"
-        if reason:
-            tap.detail = reason
-        elif destination:
-            tap.to_sig = destination.sig
-            if before.kind != "menu":
-                self._link(before.sig, destination.sig, tap.element)
-        return destination
+        destination = self._register(after, path, before.depth + 1, kind)
+        tap.result, tap.to_sig = "changed", destination.sig
+        if before.kind != "menu":
+            self._link(before.sig, destination.sig, tap.element)
+        yield self._walk_window(destination, initial)
 
-    def _walk_window(self, screen: Screen) -> None:
+    def _walk_window(self, screen: Screen, previous: Snapshot | None = None) -> Iterator:
         if screen.sig in self.walked:
             return
         self.walked.add(screen.sig)
         controls = [e for e in screen.snap.elements if e.visible and e.role in DESKTOP_ROLES and
                     e.tag not in ("MenuBarItem", "MenuItem")]
-        for reference in sorted(controls, key=lambda e: bool(CLOSE_RE.search(e.name))):
+        existing_controls = {(e.tag, normalize(e.name)) for e in previous.elements if e.visible} if previous else set()
+        # Work through the controls just revealed by a drawer or popup before exploring shared navigation again.
+        for reference in sorted(controls, key=lambda e: (bool(CLOSE_RE.search(e.name)), (e.tag, normalize(e.name)) in existing_controls)):
             tap = self._tap_record(screen, reference)
             if tap.action_class != "safe":
                 continue
@@ -818,8 +850,7 @@ class _DesktopTraversal:
             if control is None or self._decision(control)[0] != "safe" or not self._invoke(control):
                 self._unreachable(tap, self._action_limit() or "control is no longer reliably accessible")
                 continue
-            if destination := self._observe_tap(screen, tap, before, [*screen.path, control]):
-                self._walk_window(destination)
+            yield from self._observe_tap(screen, tap, before, [*screen.path, control])
 
         for reference in screen.snap.scroll_areas:
             for direction in (1, -1):
@@ -836,15 +867,14 @@ class _DesktopTraversal:
                 after = self._snapshot(0.5)
                 if after is None or self._window_key(after) == screen.sig:
                     continue
-                destination, _ = self._register(after, screen.path, screen.depth + 1, screen.kind)
-                if destination is not None:
-                    self._link(screen.sig, destination.sig, area, delta_y)
-                    if reverse := self._match(after.scroll_areas, area):
-                        self._link(destination.sig, screen.sig, reverse, -delta_y)
-                    self._walk_window(destination)
+                destination = self._register(after, screen.path, screen.depth + 1, screen.kind)
+                self._link(screen.sig, destination.sig, area, delta_y)
+                if reverse := self._match(after.scroll_areas, area):
+                    self._link(destination.sig, screen.sig, reverse, -delta_y)
+                yield self._walk_window(destination, before)
 
     def _walk_menu(self, window: Screen, parent: Screen, chain: list[ObservedElement], tap: Tap, *,
-                   opened: tuple[Snapshot, list[ObservedElement]] | None = None, browse_only: bool = False) -> None:
+                   opened: tuple[Snapshot, list[ObservedElement]] | None = None, browse_only: bool = False) -> Iterator:
         show = opened or self._show_menu(window, chain)
         if show is None:
             self._unreachable(tap, self._action_limit() or "the menu did not expose selectable items")
@@ -852,10 +882,8 @@ class _DesktopTraversal:
         current, items = show
         menu_label = " > ".join(e.name for e in chain)
         snap = replace(current, elements=items, texts=[chain[-1].name], activity=f"menu:{menu_label}")
-        screen, reason = self._register(snap, [*window.path, *chain], parent.depth + 1, "menu")
-        tap.result, tap.detail = "changed", reason or ("dropdown opened" if browse_only else "application menu opened")
-        if screen is None:
-            return
+        screen = self._register(snap, [*window.path, *chain], parent.depth + 1, "menu")
+        tap.result, tap.detail = "changed", "dropdown opened" if browse_only else "application menu opened"
         tap.to_sig = screen.sig
         self.menus[screen.sig] = (window, chain)
         if screen.sig in self.walked:
@@ -871,22 +899,19 @@ class _DesktopTraversal:
                 self._unreachable(choice, reason)
                 continue
             if reference.haspopup == "menu":
-                self._walk_menu(window, screen, [*chain, reference], choice)
+                yield self._walk_menu(window, screen, [*chain, reference], choice)
                 continue
             scope = self._show_menu(window, chain)
             control = self._match(scope[1], reference) if scope else None
             if control is None or self._decision(control)[0] != "safe" or not self._invoke(control):
                 self._unreachable(choice, self._action_limit() or "could not safely select this menu item")
                 continue
-            if destination := self._observe_tap(screen, choice, window.snap, [*screen.path, control]):
-                self._walk_window(destination)
+            before = scope[0]
+            yield from self._observe_tap(screen, choice, before, [*screen.path, control])
 
     def run(self, first: Snapshot) -> None:
-        self.explorer.home, _ = self._register(first, [], 0)
-        home = self.explorer.home
-        if home is None:
-            return
-        self._walk_window(home)
+        home = self.explorer.home = self._register(first, [], 0)
+        _walk_branches(self._walk_window(home))
 
         # The app-global menu bar may be reachable even after a window can no longer be
         # restored. The live window is then the context for its menu destinations.
@@ -897,7 +922,7 @@ class _DesktopTraversal:
                         e.name and e.name.casefold() not in APPLE_MENU_LABELS):
                 tap = self._tap_record(window, bar)
                 if tap.action_class == "safe":
-                    self._walk_menu(window, window, [bar], tap)
+                    _walk_branches(self._walk_menu(window, window, [bar], tap))
             if self.dev.app_state() == 4 and not self._action_limit():
                 self.dev.back()  # dismiss an open application menu
             self._recover_window(home)

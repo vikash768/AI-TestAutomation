@@ -1,4 +1,6 @@
 """Native app pipeline: code extraction, UI tree parsing, safety, screen checks, routing."""
+import json
+import time
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -228,6 +230,54 @@ def submission_client(tmp_path, monkeypatch):
         yield client, database_url
 
 
+@pytest.mark.parametrize("platform, kind, key, build", [
+    ("android", "emulator", "avd:QA_Tablet", "/tmp/fixture.apk"),
+    ("ios", "simulator", "simulator:qa-tablet", "/tmp/fixture.app"),
+])
+def test_mobile_catalog_and_run_stay_with_selected_worker(submission_client, tmp_path, monkeypatch, platform, kind, key, build):
+    from qaplatform import worker
+    from qaplatform.db.models import Run
+    from qaplatform.db.session import session
+
+    client, database_url = submission_client
+    workers = tmp_path / "artifacts" / "workers"
+    catalog_dir = workers / f"{platform}-devices"
+    catalog_dir.mkdir(parents=True)
+    snapshot_name = "host-with-tablet-1.json"
+    (workers / snapshot_name).write_text(json.dumps({"host": "host-with-tablet", "platforms": [platform], "ts": time.time()}))
+    device = {"key": key, "name": "QA Tablet", "kind": kind, "form_factor": "tablet", "state": "stopped", "selectable": True}
+    snapshot = catalog_dir / snapshot_name
+    snapshot.write_text(json.dumps({"available": True, "devices": [device], "ts": time.time()}))
+    response = client.get(f"/api/mobile/devices/{platform}")
+    assert response.json()["host"] == "host-with-tablet"
+    assert response.json()["devices"] == [device]
+    assert response.headers["Cache-Control"] == "no-store"
+
+    fields = {"platform": platform, "test_mode": "frontend", "project": "Device picker", "app_path": build,
+              "device_key": key, "device_host": "host-with-tablet"}
+    assert client.post("/runs", data={**fields, "device_host": "other-host"}).status_code == 400
+    if platform == "ios":
+        wrong_build = client.post("/runs", data={**fields, "app_path": "/tmp/fixture.ipa"})
+        assert wrong_build.status_code == 400 and "Simulator .app" in wrong_build.json()["detail"]
+    result = client.post("/runs", data=fields, follow_redirects=False)
+    assert result.status_code == 303, result.text
+    run_id = result.headers["location"].rsplit("/", 1)[-1]
+    with session(database_url) as db:
+        run = db.get(Run, run_id)
+        options = run.options
+        assert run.repo_url == "" and options["codebase_sources"] == []
+        assert options["test_mode"] == "frontend"
+        assert (options["device_key"], options["device_host"], options["device_label"]) == (key, "host-with-tablet", "QA Tablet")
+    monkeypatch.setattr(worker.socket, "gethostname", lambda: "other-host")
+    assert worker.claim_next(database_url, (platform,)) is None
+    monkeypatch.setattr(worker.socket, "gethostname", lambda: "host-with-tablet")
+    assert worker.claim_next(database_url, (platform,)) == (run_id, platform)
+
+    snapshot.write_text(json.dumps({"available": True, "devices": [device], "ts": time.time() - 300}))
+    assert client.get(f"/api/mobile/devices/{platform}").json()["available"] is False
+    assert client.post("/runs", data=fields).status_code == 400
+
+
 @pytest.mark.parametrize(("repo_fields", "target"), [
     ({}, "/tmp/fixture app.apk"),
     ({"repo_url": ""}, "com.example.app"),
@@ -258,7 +308,7 @@ def test_api_accepts_android_without_source(submission_client, repo_fields, targ
         assert run.repo_url == ""
         assert run.options["test_mode"] == "frontend"
         assert run.options["codebase_sources"] == []
-        assert run.options["max_pages"] == settings.max_screens
+        assert "max_pages" not in run.options
         assert run.options["branch"] == ""
         assert run.options["llm_intent"] is False
         assert run.options["journeys"] is False
@@ -269,7 +319,8 @@ def test_api_accepts_android_without_source(submission_client, repo_fields, targ
 
 
 @pytest.mark.parametrize("mode", ["backend", "full"])
-def test_api_queues_android_backend_modes(submission_client, mode):
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_api_queues_mobile_backend_modes(submission_client, mode, platform):
     from qaplatform.api.app import settings
     from qaplatform.db.models import Run
     from qaplatform.db.session import session
@@ -280,7 +331,7 @@ def test_api_queues_android_backend_modes(submission_client, mode):
     app = "com.example.app" if mode == "full" else ""
     load_options = {"load_test": True, "load_test_base_url": "https://api.example.com"} if mode == "full" else {}
     response = client.post("/runs", data={
-        "platform": "android", "test_mode": mode, "project": "Mobile QA", "repo_url": repo, "github_token": " fixture-token ",
+        "platform": platform, "test_mode": mode, "project": "Mobile QA", "repo_url": repo, "github_token": " fixture-token ",
         "app_path": app, "phase2": True, "clean_start": True, "email": "fixture@example.com", "password": "fixture-login",
         "llm_intent": True, "journeys": True, "remote_qa_data": True, **load_options,
     }, follow_redirects=False)
@@ -291,7 +342,7 @@ def test_api_queues_android_backend_modes(submission_client, mode):
     assert "fixture-token" not in run_response.text
     with session(database_url) as db:
         run = db.get(Run, run_id)
-        assert (run.status, run.platform, run.live_url) == ("queued", "android", app or "Backend source review")
+        assert (run.status, run.platform, run.live_url) == ("queued", platform, app or "Backend source review")
         assert run.repo_url == repo
         assert run.options["codebase_sources"] == [{"role": "backend", "source": repo}]
         assert all(run.options[key] is False for key in ("llm_intent", "journeys", "remote_qa_data"))
@@ -326,7 +377,7 @@ def test_api_queues_macos_modes(submission_client, mode, target):
         run = db.get(Run, response.headers["location"].rsplit("/", 1)[-1])
         assert run.platform == "macos"
         assert run.live_url == (target or "Backend source review")
-        assert run.options["test_mode"] == mode and run.options["max_pages"] == settings.macos_max_screens
+        assert run.options["test_mode"] == mode and "max_pages" not in run.options
         assert run.options["clean_start"] is False and run.options["phase2"] == (mode != "backend")
         assert run.repo_url == ("" if mode == "frontend" else repo)
         assert run.options["codebase_sources"] == ([] if mode == "frontend" else [{"role": "backend", "source": repo}])
@@ -367,16 +418,18 @@ def test_macos_installed_app_route(submission_client, monkeypatch):
     ({"repo_url": "https://user:secret@github.com/example/backend.git"}, "HTTPS backend Git URL"),
     ({"repo_url": "https://github.com/example/backend.git?token=secret"}, "HTTPS backend Git URL"),
     ({"github_token": "  "}, "Git token is required"),
-    ({"app_path": "/tmp/fixture.apk"}, "Choose Frontend or Full"),
-    ({"test_mode": "full"}, "Provide an APK file"),
-    ({"test_mode": "full", "app_path": "/tmp/fixture.apk", "github_token": ""}, "Git token is required"),
+    ({"app_path": "com.example.app"}, "Choose Frontend or Full"),
+    ({"test_mode": "full"}, "Provide an"),
+    ({"test_mode": "full", "app_path": "com.example.app", "repo_url": ""}, "HTTPS backend Git URL"),
+    ({"test_mode": "full", "app_path": "com.example.app", "github_token": ""}, "Git token is required"),
     ({"load_test": True}, "backend base URL"),
     ({"load_test": True, "load_test_base_url": "https://user:secret@api.example.com"}, "backend base URL"),
 ])
-def test_api_rejects_invalid_android_backend_inputs(submission_client, overrides, message):
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_api_rejects_invalid_mobile_backend_inputs(submission_client, overrides, message, platform):
     client, _ = submission_client
     response = client.post("/runs", data={
-        "platform": "android", "test_mode": "backend", "project": "Mobile QA", "repo_url": "https://github.com/example/backend.git",
+        "platform": platform, "test_mode": "backend", "project": "Mobile QA", "repo_url": "https://github.com/example/backend.git",
         "github_token": "fixture-token", **overrides,
     }, follow_redirects=False)
     assert response.status_code == 400

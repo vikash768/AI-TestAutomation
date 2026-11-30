@@ -249,15 +249,16 @@ def tap_results(explorer: AppExplorer, by_screen_el: dict[tuple[str, str], Compo
             tkey = f"tap|{screen.sig}|{tap.element.path_hint or tap.element.selector}"
         steps = [{"tap": p.name or p.selector} for p in (screen.path if screen else [])] + [{"tap": name}]
         if tap.result in ("skipped", "not_reached"):
+            status = "skipped" if tap.result == "skipped" or not desktop else "blocked"
             if comp is not None and comp.status == "untested":
-                comp.status = "skipped"
+                comp.status = status
                 note = tap.detail if desktop and tap.detail else f"not tapped ({tap.action_class})"
                 comp.notes = f"{comp.notes}; {note}".strip("; ")
             if desktop:
                 reason = tap.detail or ("Could not reach the control's screen" if tap.result == "not_reached" else f"Held by exploration rules ({tap.action_class})")
                 tests.append(TestRecord(test_key=tkey, name=f"Tap '{name[:60]}' on {route}", technique="smoke",
                                         category="functional", route=route, steps=steps, expected="Control can be exercised",
-                                        observed=reason, status="blocked", component_key=ckey))
+                                        observed=reason, status=status, component_key=ckey))
             continue
         dead = tap.result == "same" and tap.element.role in ("button", "link")
         transient = dead and comp is not None and bool({"toast", "sheet"} & set((comp.intent or {}).get("opens") or []))
@@ -362,7 +363,7 @@ class ActiveChecks:
                           else "skipped: it relaunches the app, and without a test account the session could not be restored afterwards")
                 self.tests.append(TestRecord(test_key=f"module|{name}", name=f"{name} checks", technique=name, category="platform", route=self.home_route,
                                              expected="Module completes", observed=reason,
-                                             status="blocked"))
+                                             status="skipped" if self.dev.platform == "macos" else "blocked"))
                 continue
             t0 = time.time()
             try:
@@ -633,6 +634,7 @@ class ActiveChecks:
                                   component_key=component.key if component else None)
                 self.tests.append(test)
                 if not (box.role == "searchbox" or normalize(box.name) in {"search", "find", "filter"}):
+                    test.status = "skipped"
                     test.observed = "Held because this field may edit saved app data"
                     continue
                 if restoration_failed or attempted >= 20:

@@ -102,6 +102,16 @@ def _plist(info: BuildInfo, plist: dict) -> None:
     info.version = plist.get("CFBundleShortVersionString", "")
 
 
+def _ios_plist(info: BuildInfo, plist: dict) -> None:
+    _plist(info, plist)
+    supported = plist.get("CFBundleSupportedPlatforms") or []
+    platform_name = str(plist.get("DTPlatformName", "")).lower()
+    if info.kind == "ipa" or platform_name == "iphoneos" or "iPhoneOS" in supported:
+        info.extra["ios_target"] = "device"
+    elif platform_name == "iphonesimulator" or "iPhoneSimulator" in supported:
+        info.extra["ios_target"] = "simulator"
+
+
 def _inspect_app_bundle(app: Path, info: BuildInfo) -> None:
     plist_path = app / "Contents" / "Info.plist"
     if not plist_path.is_file():
@@ -153,10 +163,10 @@ def resolve_build(spec: str, platform: str = "") -> BuildInfo:
         raise FileNotFoundError(f"Build not found or not readable: {path}{hint}")
     kind = KIND_OF_SUFFIX.get(path.suffix.lower())
     if kind is None:
-        raise ValueError(f"Unsupported build type '{path.suffix}'. Use .apk (Android), .ipa (iOS), .app or .dmg (macOS)")
+        raise ValueError(f"Unsupported build type '{path.suffix}'. Use .apk (Android), .ipa or .app (iOS), .app or .dmg (macOS)")
     if kind == "aab":
         raise ValueError("An .aab is a Play Store bundle and cannot be installed directly; build an .apk (e.g. ./gradlew assembleRelease)")
-    detected = PLATFORM_OF_KIND[kind]
+    detected = "ios" if kind == "app" and platform == "ios" else PLATFORM_OF_KIND[kind]
     if platform and platform != detected:
         raise ValueError(f"A .{kind} build runs on {detected}, but the run asks for {platform}")
     info = BuildInfo(platform=detected, kind=kind, path=str(path.resolve()), launch_path=str(path.resolve()))
@@ -167,14 +177,21 @@ def resolve_build(spec: str, platform: str = "") -> BuildInfo:
         if kind == "apk":
             _inspect_apk(path, info)
         elif kind == "ipa":
+            info.extra["ios_target"] = "device"
             with zipfile.ZipFile(path) as zf:
                 plists = [n for n in zf.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
                 if plists:
-                    _plist(info, plistlib.loads(zf.read(plists[0])))
+                    _ios_plist(info, plistlib.loads(zf.read(plists[0])))
         elif kind == "dmg":
             app = _mount_dmg(path, info)
             info.launch_path = str(app)
             _inspect_app_bundle(app, info)
+        elif kind == "app" and detected == "ios":
+            metadata = path / "Info.plist"
+            if not metadata.is_file():
+                raise ValueError("Choose an iOS .app build with an Info.plist at the root of the bundle.")
+            with metadata.open("rb") as file:
+                _ios_plist(info, plistlib.load(file))
         elif kind == "app":
             _inspect_app_bundle(path, info)
     except PermissionError as exc:
