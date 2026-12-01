@@ -253,3 +253,19 @@ def test_macos_reports_no_testable_window_content_and_budget():
     limited = walk(fixture, budget_seconds=0)
     assert any("time budget" in limit for limit in limited.coverage_details()["limits"])
     assert limited.coverage_details()["unreachable"] == 1
+
+
+def test_macos_exploration_seconds_defaults_and_overrides(monkeypatch):
+    from qaplatform.config import Settings
+
+    assert Settings().macos_exploration_seconds == 900
+    monkeypatch.delenv("MACOS_EXPLORATION_SECONDS", raising=False)
+    assert Settings.from_env().macos_exploration_seconds == 900
+    monkeypatch.setenv("MACOS_EXPLORATION_SECONDS", "")
+    assert Settings.from_env().macos_exploration_seconds == 900
+    monkeypatch.setenv("MACOS_EXPLORATION_SECONDS", "120")
+    assert Settings.from_env().macos_exploration_seconds == 120
+    monkeypatch.setenv("MACOS_EXPLORATION_SECONDS", "0")
+    assert Settings.from_env().macos_exploration_seconds is None
+    monkeypatch.setenv("MACOS_EXPLORATION_SECONDS", "-5")
+    assert Settings.from_env().macos_exploration_seconds is None

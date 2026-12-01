@@ -64,7 +64,7 @@ class Settings:
     ios_simulator_wda_path: str = ""
     ios_wda_xcode_config: str = ""
     ios_wda_bundle_id: str = ""
-    macos_exploration_seconds: int | None = None
+    macos_exploration_seconds: int | None = 900
     app_launch_timeout_s: int = 60
 
     @classmethod
@@ -91,6 +91,6 @@ class Settings:
             ios_simulator_wda_path=os.environ.get("IOS_SIMULATOR_WDA_PATH", "").strip(),
             ios_wda_xcode_config=os.environ.get("IOS_WDA_XCODE_CONFIG", "").strip(),
             ios_wda_bundle_id=os.environ.get("IOS_WDA_BUNDLE_ID", "").strip(),
-            macos_exploration_seconds=max(0, _int("MACOS_EXPLORATION_SECONDS", 0)) or None,
+            macos_exploration_seconds=max(0, _int("MACOS_EXPLORATION_SECONDS", cls.macos_exploration_seconds or 900)) or None,
             app_launch_timeout_s=_int("APP_LAUNCH_TIMEOUT_S", 60),
         )
